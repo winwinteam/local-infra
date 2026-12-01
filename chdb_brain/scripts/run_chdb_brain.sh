@@ -104,7 +104,7 @@ done
 if [ "$READY" -ne 1 ]; then
   echo "" >&2
   echo "ERROR: chDB Brain failed to become ready within 60 seconds." >&2
-  "$CONTAINER_CLI" logs --tail 50 chdb_brain 2>/dev/null || true
+  "$CONTAINER_CLI" logs --tail 50 chdb_brain >&2 || true
   exit 1
 fi
 
