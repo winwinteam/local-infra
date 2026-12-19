@@ -1,0 +1,30 @@
+# Standalone VictoriaLogs hub for local Kubernetes (`kind`) and container stdout logs.
+# Runs on `otel-hub` so `podman network connect kind victorialogs` works without
+# restarting VictoriaLogs, while publishing :9428 on localhost for Grafana.
+#
+# Quick start:
+#   podman network create otel-hub 2>/dev/null || true
+#   cp .env.example .env
+#   podman compose up -d
+
+name: victorialogs
+
+services:
+  victorialogs:
+    image: docker.io/victoriametrics/victoria-logs:${VICTORIALOGS_IMAGE_TAG:-latest}
+    container_name: victorialogs
+    restart: unless-stopped
+    mem_limit: ${VICTORIALOGS_MEM_LIMIT:-512m}
+    ports:
+      - '${VICTORIALOGS_PORT:-9428}:9428'
+    volumes:
+      - './data:/victoria-logs-data:Z'
+    command:
+      - '-storageDataPath=/victoria-logs-data'
+      - '-retentionPeriod=${VICTORIALOGS_RETENTION:-7d}'
+    networks:
+      - otel-hub
+
+networks:
+  otel-hub:
+    external: true
