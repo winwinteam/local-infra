@@ -52,15 +52,42 @@ def load_env_file(env_path: Path) -> dict[str, str]:
     return env_vars
 
 
-def parse_iso_to_ns(iso_str: str | None) -> int:
-    """Parse ISO-8601 timestamp string from transcript to epoch nanoseconds."""
+def parse_iso_to_utc(iso_str: str | None) -> datetime:
+    """Parse ISO-8601 timestamp string into a UTC datetime, defaulting to now(UTC)."""
     if not iso_str:
-        return int(datetime.now(UTC).timestamp() * 1_000_000_000)
+        return datetime.now(UTC)
     try:
         dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
-        return int(dt.timestamp() * 1_000_000_000)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
     except (ValueError, TypeError):
-        return int(datetime.now(UTC).timestamp() * 1_000_000_000)
+        return datetime.now(UTC)
+
+
+def parse_iso_to_ns(iso_str: str | None) -> int:
+    """Parse ISO-8601 timestamp string from transcript to epoch nanoseconds."""
+    return int(parse_iso_to_utc(iso_str).timestamp() * 1_000_000_000)
+
+
+def build_turn_trace_id(
+    conv_id: str,
+    user_step: dict | None,
+    fallback_step_idx: int = 0,
+) -> tuple[int, str, str, int]:
+    """Build a UTC timestamp-incremental, collision-safe 128-bit OTel trace ID.
+
+    Format: YYYYMMDDHHMMSS (14 UTC digits) + 18 hex chars from SHA-256(conv_id:step_idx:ts)
+    for a valid 32-char lowercase hex OTel trace_id that sorts chronologically.
+    """
+    dt_utc = parse_iso_to_utc(user_step.get("created_at") if user_step else None)
+    ts_prefix = dt_utc.strftime("%Y%m%d%H%M%S")
+    turn_timestamp = dt_utc.strftime("%Y%m%d-%H%M-%S")
+    raw_step_idx = user_step.get("step_index") if user_step else None
+    turn_step_idx = int(raw_step_idx) if raw_step_idx is not None else int(fallback_step_idx)
+    suffix = hashlib.sha256(f"{conv_id}:{turn_step_idx}:{ts_prefix}".encode()).hexdigest()[:18]
+    trace_hex = f"{ts_prefix}{suffix}"
+    return int(trace_hex, 16), trace_hex, turn_timestamp, turn_step_idx
 
 
 def extract_turn_steps(
@@ -283,12 +310,12 @@ def export_step() -> None:
             set_span_in_context,
         )
 
-        # Map conversationId (UUID) into the 128-bit OTel trace_id
-        clean_uuid = conv_id.replace("-", "")
-        trace_id = (
-            int(clean_uuid, 16)
-            if len(clean_uuid) == 32
-            else uuid.uuid5(uuid.NAMESPACE_DNS, conv_id).int
+        # Extract turn steps once so both Stop and PostToolUse share the same turn trace_id
+        user_step, turn_steps, final_response = extract_turn_steps(transcript_path)
+        trace_id, trace_hex, turn_timestamp, turn_step_idx = build_turn_trace_id(
+            conv_id=conv_id,
+            user_step=user_step,
+            fallback_step_idx=payload.get("stepIdx", 0),
         )
 
         class FixedTraceIdGenerator(IdGenerator):
@@ -329,7 +356,6 @@ def export_step() -> None:
         tracer = provider.get_tracer("antigravity-otel-exporter")
 
         if is_stop_event:
-            user_step, turn_steps, final_response = extract_turn_steps(transcript_path)
             now_ns = int(datetime.now(UTC).timestamp() * 1_000_000_000)
             turn_start_ns = parse_iso_to_ns(user_step.get("created_at")) if user_step else now_ns
             turn_end_ns = now_ns
@@ -340,6 +366,8 @@ def export_step() -> None:
             # 1. Root Span (covers the whole turn timeline)
             root_span = tracer.start_span("agent:turn", start_time=turn_start_ns)
             root_span.set_attribute("session.id", conv_id)
+            root_span.set_attribute("turn.timestamp", turn_timestamp)
+            root_span.set_attribute("turn.step_index", turn_step_idx)
             root_span.set_attribute("langfuse.observation.type", "SPAN")
             root_span.set_attribute("input.value", user_prompt)
             root_span.set_attribute("output.value", final_response)
@@ -420,7 +448,7 @@ def export_step() -> None:
             root_span.end(end_time=turn_end_ns)
             sys.stderr.write(
                 f"[export_agy_otel_to_langfuse] Exported full trace tree "
-                f"for session {conv_id} to {langfuse_url}\n"
+                f"(trace_id={trace_hex}) for session {conv_id} to {langfuse_url}\n"
             )
         else:
             # Live PostToolUse fallback when AGY_EXPORT_ON_TOOL_USE=true
@@ -429,8 +457,8 @@ def export_step() -> None:
             tool_args = tool_call.get("args", {})
             step_idx = payload.get("stepIdx", 0)
 
-            # Link live tool span under the deterministic root span ID
-            root_span_id = deterministic_span_id(conv_id, "root_turn")
+            # Link live tool span under the deterministic per-turn root span ID
+            root_span_id = deterministic_span_id(conv_id, f"root_turn:{turn_step_idx}")
             parent_ctx = set_span_in_context(
                 NonRecordingSpan(
                     SpanContext(
@@ -445,6 +473,8 @@ def export_step() -> None:
             with tracer.start_as_current_span(f"tool:{tool_name}", context=parent_ctx) as span:
                 span.set_attribute("step.index", step_idx)
                 span.set_attribute("session.id", conv_id)
+                span.set_attribute("turn.timestamp", turn_timestamp)
+                span.set_attribute("turn.step_index", turn_step_idx)
                 span.set_attribute("model.name", model_name)
                 span.set_attribute("langfuse.observation.type", "SPAN")
                 span.set_attribute("tool.name", tool_name)
