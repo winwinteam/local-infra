@@ -10,6 +10,14 @@ from dataclasses import dataclass, field
 _DB_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
+class S3UnavailableError(RuntimeError):
+    """Raised when the configured S3/RustFS endpoint cannot be reached."""
+
+
+class S3OperationError(RuntimeError):
+    """Raised when a chDB ``s3()`` backup or restore query fails."""
+
+
 @dataclass(frozen=True)
 class S3Config:
     """Configuration for optional S3/RustFS Parquet backup and restore.

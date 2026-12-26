@@ -124,7 +124,7 @@ bash scripts/test_chdb_brain.sh
 
 ## API Documentation (Scalar — Local, GitHub Pages & Cloudflare)
 
-- **Service Markdown docs:** [docs/architecture.md](docs/architecture.md) (`chdb_brain/docs/` holds pure Markdown documentation, matching `langfuse/docs/`).
+- **Service Markdown docs:** [docs/architecture.md](docs/architecture.md) and [docs/runbook.md](docs/runbook.md) (`chdb_brain/docs/` holds pure Markdown documentation, matching `langfuse/docs/`).
 - **Live Scalar UI:** `http://127.0.0.1:8765/docs` (`http://127.0.0.1:8765/openapi.json`).
 - **Unified Monorepo Portal:** published from root [`docs-portal/`](../docs-portal/) via [`.github/workflows/docs-portal.yml`](../.github/workflows/docs-portal.yml) to both **GitHub Pages** (`https://winwinteam.github.io/local-infra/`) and **Cloudflare Workers Static Assets** (`cf` CLI + Vite plugin).
 

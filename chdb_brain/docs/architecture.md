@@ -100,7 +100,102 @@ sequenceDiagram
     Srv->>Srv: gc.collect() + malloc_trim(0)
 ```
 
+## WORM & Append-Only Restore Design (`LEFT ANTI JOIN`)
+
+`POST /api/restore` (and MCP `brain_restore`) defaults to **`replace=false`**, implementing an **idempotent, append-only** merge via ClickHouse's `LEFT ANTI JOIN` instead of destructive `TRUNCATE` + reload.
+
+### Why `replace=true` (`TRUNCATE`) Violates WORM & Append-Only Auditability
+
+Running `TRUNCATE TABLE brain.memories; TRUNCATE TABLE brain.transcripts;` before importing Parquet snapshots breaks append-only invariants in three ways:
+
+1. **Destructive overwrite (violates WORM):** Existing rows—including any memories or transcripts written **after** the snapshot was taken—are permanently erased rather than preserved as immutable history.
+2. **Broken audit chain:** Rewriting historical table state prevents proving what the database contained before the restore.
+3. **Non-atomic failure window:** Even with a pre-`TRUNCATE` snapshot readability check, a mid-transfer failure (network drop or OOM) during the second table import leaves the tables truncated until retried.
+
+### How `LEFT ANTI JOIN` Works
+
+`A LEFT ANTI JOIN B ON A.key = B.key` returns **only the rows from `A` (left) that have no matching key in `B` (right)**.
+
+```mermaid
+flowchart LR
+    SNAP["Left: S3/RustFS Parquet Snapshot (s3() table function)"]
+    LOCAL["Right: Local Key-Only Hash Set (SELECT key FROM brain.*)"]
+    JOIN["LEFT ANTI JOIN ON key + LIMIT 1 BY key"]
+    DROP["Matching keys dropped (prevents duplicates)"]
+    INSERT["Missing keys appended (INSERT INTO brain.*)"]
+    KEEP["Local-only rows untouched (no TRUNCATE)"]
+
+    SNAP --> JOIN
+    LOCAL --> JOIN
+    JOIN -->|"Key exists locally"| DROP
+    JOIN -->|"Key missing locally"| INSERT
+    LOCAL -.->|"Never erased"| KEEP
+```
+
+**Worked Example (`brain.memories`):**
+
+| Stage | Row IDs | Result |
+| :--- | :--- | :--- |
+| Local table before restore | `{A, C}` | `A` (old), `C` (written after backup) |
+| RustFS Parquet snapshot | `{A, B}` | `A` (already local), `B` (missing locally) |
+| `LEFT ANTI JOIN` output | `{B}` | `A` is dropped; only missing `B` passes through |
+| Local table after 1st restore | `{A, B, C}` | `A` kept once, `B` restored, `C` preserved |
+| Local table after 2nd restore | `{A, B, C}` | **0 new rows inserted** (strictly idempotent) |
+
+### Production SQL Queries (`app/src/repository.py`)
+
+`brain.memories` (`MergeTree`, deduplicated by UUID `id`):
+
+```sql
+INSERT INTO brain.memories
+SELECT s.*
+FROM s3('<memories_url>', '<access_key>', '<secret_key>', 'Parquet') AS s
+LEFT ANTI JOIN (SELECT id FROM brain.memories) AS m
+  ON s.id = m.id
+LIMIT 1 BY s.id
+SETTINGS s3_retry_attempts = 2, s3_connect_timeout_ms = 2000,
+         s3_request_timeout_ms = 15000, s3_max_single_read_retries = 1
+```
+
+`brain.transcripts` (`ReplacingMergeTree(ingested_at)`, deduplicated by composite key):
+
+```sql
+INSERT INTO brain.transcripts
+SELECT s.*
+FROM s3('<transcripts_url>', '<access_key>', '<secret_key>', 'Parquet') AS s
+LEFT ANTI JOIN (
+    SELECT source, agent, conversation_id, entry_id
+    FROM brain.transcripts FINAL
+) AS t
+  ON s.source = t.source
+ AND s.agent = t.agent
+ AND s.conversation_id = t.conversation_id
+ AND s.entry_id = t.entry_id
+LIMIT 1 BY s.source, s.agent, s.conversation_id, s.entry_id
+SETTINGS s3_retry_attempts = 2, s3_connect_timeout_ms = 2000,
+         s3_request_timeout_ms = 15000, s3_max_single_read_retries = 1
+```
+
+### ClickHouse / chDB Engineering Properties
+
+- **Compact right-side hash table:** ClickHouse materializes the right side of a hash join in memory. Projecting only key columns (`SELECT id FROM brain.memories` or the 4 transcript key columns) avoids loading `content` / `metadata` into RAM under `CHDB_BRAIN_MAX_QUERY_MEM_BYTES`.
+- **No SQL `NULL` pitfall:** Key columns (`id`, `source`, `agent`, `conversation_id`, `entry_id`) are non-nullable `String` / `LowCardinality(String)`, so equality matching is exact.
+- **Intra-snapshot deduplication (`LIMIT 1 BY ...`):** `LEFT ANTI JOIN` only compares snapshot rows against *existing* local rows. Adding `LIMIT 1 BY` guarantees duplicate keys inside a single Parquet snapshot are also collapsed to one row.
+- **Fail-fast S3 safeguards:**
+  - TCP reachability preflight runs *before* acquiring chDB's single-writer lock (`HTTP 503` in milliseconds when RustFS is stopped).
+  - Bounded S3 settings (`s3_retry_attempts = 2`) prevent chDB `4.5.1`'s default `500`-retry hang.
+  - When `replace=true` is explicitly requested for disaster-recovery resets, both Parquet snapshots are verified readable via `SELECT count() FROM s3(...)` *before* `TRUNCATE TABLE` runs (`HTTP 502` abort if unreadable).
+  - S3 credentials are redacted from all error strings before logging or returning JSON, and step-by-step `INFO` logs record exact `append/anti-join` row deltas (`+N new`), totals, and elapsed timings.
+
+### Scope & Future WORM Hardening
+
+`POST /api/backup` currently writes to fixed keys (`memories.parquet` and `transcripts.parquet`) with `s3_truncate_on_insert = 1` for compatibility with `scripts/mirror_to_rustfs.py` and `scripts/rustfs_sql.py`. Full end-to-end WORM compliance can be extended in two follow-up layers:
+
+1. **Immutable snapshot objects in RustFS:** Write each backup under a unique timestamped prefix (e.g., `brains/<user>/snapshots/<iso-utc>/`) and enable S3 Object Lock / bucket versioning.
+2. **Append-only audit log (`brain.audit_log`):** Record every backup, restore, and ingest operation (timestamp, action, snapshot URL, before/after row counts, status) in a dedicated never-truncated `MergeTree` table.
+
 ## API Reference
 
+- **Operations Runbook:** see [runbook.md](runbook.md) for syncing `~/.gemini` prompt history, checking chDB rows (`brain_stats` / `brain_query.py`), and running RustFS backups.
 - **Unified Portal (Scalar):** see the `API Reference` tab in the `local-infra` docs portal (`chdb-brain`).
 - **Live Server (Host PC):** `http://127.0.0.1:8765/docs` (`http://127.0.0.1:8765/openapi.json`).

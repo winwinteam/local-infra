@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .config import BrainConfig, S3Config
+from .config import BrainConfig, S3Config, S3OperationError, S3UnavailableError
 from .openapi import (
     API_DESCRIPTION,
     API_TITLE,
@@ -41,6 +41,8 @@ __all__ = [
     "ChDBSessionManager",
     "QueryParamSpec",
     "S3Config",
+    "S3OperationError",
+    "S3UnavailableError",
     "api_doc",
     "build_openapi_schema",
     "create_doc_routes",

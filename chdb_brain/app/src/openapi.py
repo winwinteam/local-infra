@@ -301,14 +301,15 @@ def render_scalar_html(*, title: str, openapi_url: str = "./openapi.json") -> st
   <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
   <script>
     Scalar.createApiReference('#app', {{
-      url: '{openapi_url}',
-      theme: 'default',
-      darkMode: true,
-      layout: 'modern',
-      defaultHttpClient: {{
+        hideClientButton: true,
+        url: '{openapi_url}',
+        theme: 'default',
+        darkMode: true,
+        layout: 'modern',
+        defaultHttpClient: {{
         targetKey: 'shell',
         clientKey: 'curl'
-      }}
+        }}
     }});
   </script>
 </body>

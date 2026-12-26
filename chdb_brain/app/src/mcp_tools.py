@@ -158,10 +158,20 @@ def create_mcp_server(service: BrainService) -> FastMCP:
     async def brain_restore(
         replace: Annotated[
             bool,
-            Field(description="When true, truncate both tables before restoring from Parquet."),
+            Field(
+                description=(
+                    "When false (default), restores only missing rows idempotently via "
+                    "LEFT ANTI JOIN (append-only). When true, verifies both Parquet snapshots "
+                    "are readable, then truncates both tables before importing."
+                )
+            ),
         ] = False,
     ) -> dict[str, Any]:
-        """Restore memories and transcripts from the configured S3/RustFS Parquet snapshots."""
+        """Restore memories and transcripts from the configured S3/RustFS Parquet snapshots.
+
+        Uses idempotent ``LEFT ANTI JOIN`` append-only semantics by default
+        (``replace=false``) so existing local rows are preserved without duplicates.
+        """
         return await service.restore(replace=replace)
 
     return mcp

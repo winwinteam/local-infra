@@ -24,11 +24,16 @@ Modular architecture lives under ``app/src/``:
 from __future__ import annotations
 
 import contextlib
+import logging
+import sys
+import time
 from typing import Any
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.routing import Mount
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.src import (
     API_DESCRIPTION,
@@ -45,6 +50,73 @@ from app.src import (
     describe_mcp_tools,
 )
 
+http_logger = logging.getLogger("app.http")
+
+
+class _HttpTimingMiddleware:
+    """Pure-ASGI middleware emitting timing headers and structured access logs.
+
+    Avoids Starlette's ``BaseHTTPMiddleware`` so Streamable HTTP / SSE responses
+    on ``/mcp`` are never buffered.
+
+    Args:
+        app: Wrapped ASGI application.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Measure request duration and response byte size for HTTP requests."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        start = time.perf_counter()
+        status_code = 500
+        size_bytes = 0
+        method = str(scope.get("method", ""))
+        path = str(scope.get("path", ""))
+        qs = scope.get("query_string", b"").decode("latin-1")
+        target = f"{path}?{qs}" if qs else path
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status_code, size_bytes
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                headers = list(message.get("headers", ()))
+                headers.append((b"x-process-time-ms", f"{elapsed_ms:.2f}".encode("ascii")))
+                headers.append((b"server-timing", f"app;dur={elapsed_ms:.2f}".encode("ascii")))
+                message = {**message, "headers": headers}
+            elif message["type"] == "http.response.body":
+                size_bytes += len(message.get("body", b""))
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            total_ms = (time.perf_counter() - start) * 1000.0
+            http_logger.info(
+                "%s %s status=%d duration_ms=%.2f size_bytes=%d",
+                method,
+                target,
+                status_code,
+                total_ms,
+                size_bytes,
+            )
+
+
+def _configure_logging() -> None:
+    """Ensure ``app.*`` INFO logs stream directly to stdout under Uvicorn/Podman."""
+    app_logger = logging.getLogger("app")
+    if not app_logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s"))
+        app_logger.addHandler(handler)
+    app_logger.setLevel(logging.INFO)
+    app_logger.propagate = False
+
 
 def create_app(config: BrainConfig | None = None) -> Starlette:
     """Assemble and return the configured Starlette ASGI application.
@@ -58,6 +130,7 @@ def create_app(config: BrainConfig | None = None) -> Starlette:
         auto-generated OpenAPI/Swagger/ReDoc documentation routes, and the
         FastMCP Streamable HTTP server at ``/mcp``.
     """
+    _configure_logging()
     cfg = config or BrainConfig.from_env()
 
     repo_ref: list[BrainRepository] = []
@@ -98,6 +171,7 @@ def create_app(config: BrainConfig | None = None) -> Starlette:
             *doc_routes,
             Mount("/", app=mcp.streamable_http_app()),
         ],
+        middleware=[Middleware(_HttpTimingMiddleware)],
         lifespan=lifespan,
     )
     app.state.brain_service = service

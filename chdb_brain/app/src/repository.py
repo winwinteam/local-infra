@@ -2,17 +2,64 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import socket
+import time
+import urllib.parse
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import chdb.session as chs
 
-from .config import BrainConfig
+from .config import BrainConfig, S3Config, S3OperationError, S3UnavailableError
 from .session import ChDBSessionManager
 
+logger = logging.getLogger(__name__)
+
 READ_ONLY_PREFIXES = ("SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
+_S3_READ_SETTINGS = (
+    "s3_retry_attempts = 2, "
+    "s3_connect_timeout_ms = 2000, "
+    "s3_request_timeout_ms = 15000, "
+    "s3_max_single_read_retries = 1"
+)
+_S3_WRITE_SETTINGS = (
+    "s3_truncate_on_insert = 1, "
+    "s3_retry_attempts = 2, "
+    "s3_connect_timeout_ms = 2000, "
+    "s3_request_timeout_ms = 15000, "
+    "s3_max_unexpected_write_error_retries = 1"
+)
+
+
+def _redact_s3_secrets(message: str, s3: S3Config) -> str:
+    """Replace configured S3 access/secret keys with ``***`` in error text."""
+    redacted = message
+    for secret in (s3.secret_key, s3.access_key):
+        if secret:
+            redacted = redacted.replace(secret, "***")
+    return redacted
+
+
+def _check_s3_endpoint_sync(endpoint: str, timeout: float = 2.0) -> None:
+    """Fast TCP reachability check before acquiring the chDB session lock."""
+    parsed = urllib.parse.urlparse(endpoint)
+    host = parsed.hostname
+    if not host:
+        raise S3UnavailableError(f"Invalid S3 endpoint URL: {endpoint}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            pass
+    except OSError as exc:
+        raise S3UnavailableError(
+            f"S3/RustFS endpoint {endpoint} is unreachable ({exc}). "
+            "Start RustFS (bash rustfs/scripts/run_rustfs.sh or "
+            "bash chdb_brain/scripts/backup_to_rustfs.sh) and retry."
+        ) from exc
 
 
 def sql_quote(value: str) -> str:
@@ -300,20 +347,47 @@ class BrainRepository:
         s3 = self._config.s3
         mem_url = s3.object_url("memories.parquet")
         tx_url = s3.object_url("transcripts.parquet")
-        await self._sessions.query(
-            f"INSERT INTO FUNCTION s3({sql_quote(mem_url)}, {sql_quote(s3.access_key)}, "
-            f"{sql_quote(s3.secret_key)}, 'Parquet') "
-            f"SETTINGS s3_truncate_on_insert = 1 "
-            f"SELECT * FROM {self.db_name}.memories",
-            "CSV",
-        )
-        await self._sessions.query(
-            f"INSERT INTO FUNCTION s3({sql_quote(tx_url)}, {sql_quote(s3.access_key)}, "
-            f"{sql_quote(s3.secret_key)}, 'Parquet') "
-            f"SETTINGS s3_truncate_on_insert = 1 "
-            f"SELECT * FROM {self.db_name}.transcripts FINAL",
-            "CSV",
-        )
+        total_start = time.monotonic()
+
+        logger.info("S3 backup: checking endpoint %s", s3.endpoint)
+        await asyncio.to_thread(_check_s3_endpoint_sync, s3.endpoint)
+
+        try:
+            logger.info("S3 backup: exporting %s.memories -> %s", self.db_name, mem_url)
+            step_start = time.monotonic()
+            await self._sessions.query(
+                f"INSERT INTO FUNCTION s3({sql_quote(mem_url)}, {sql_quote(s3.access_key)}, "
+                f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                f"SETTINGS {_S3_WRITE_SETTINGS} "
+                f"SELECT * FROM {self.db_name}.memories",
+                "CSV",
+            )
+            logger.info(
+                "S3 backup: exported %s.memories in %.2fs",
+                self.db_name,
+                time.monotonic() - step_start,
+            )
+
+            logger.info("S3 backup: exporting %s.transcripts FINAL -> %s", self.db_name, tx_url)
+            step_start = time.monotonic()
+            await self._sessions.query(
+                f"INSERT INTO FUNCTION s3({sql_quote(tx_url)}, {sql_quote(s3.access_key)}, "
+                f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                f"SETTINGS {_S3_WRITE_SETTINGS} "
+                f"SELECT * FROM {self.db_name}.transcripts FINAL",
+                "CSV",
+            )
+            logger.info(
+                "S3 backup: exported %s.transcripts FINAL in %.2fs (total %.2fs)",
+                self.db_name,
+                time.monotonic() - step_start,
+                time.monotonic() - total_start,
+            )
+        except Exception as exc:
+            safe_err = _redact_s3_secrets(str(exc), s3)
+            logger.error("S3 backup failed: %s", safe_err)
+            raise S3OperationError(f"S3 backup failed: {safe_err}") from exc
+
         return {"status": "backed_up", "memories_url": mem_url, "transcripts_url": tx_url}
 
     async def restore_from_s3(self, *, replace: bool = False) -> dict[str, Any]:
@@ -321,21 +395,165 @@ class BrainRepository:
         s3 = self._config.s3
         mem_url = s3.object_url("memories.parquet")
         tx_url = s3.object_url("transcripts.parquet")
+        total_start = time.monotonic()
+
+        logger.info("S3 restore (replace=%s): checking endpoint %s", replace, s3.endpoint)
+        await asyncio.to_thread(_check_s3_endpoint_sync, s3.endpoint)
+
         if replace:
+            logger.info(
+                "S3 restore (replace=True): verifying Parquet snapshots exist before TRUNCATE"
+            )
+            try:
+                mem_count_raw = await self._sessions.query(
+                    f"SELECT count() FROM s3({sql_quote(mem_url)}, {sql_quote(s3.access_key)}, "
+                    f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                    f"SETTINGS {_S3_READ_SETTINGS}",
+                    "CSV",
+                )
+                tx_count_raw = await self._sessions.query(
+                    f"SELECT count() FROM s3({sql_quote(tx_url)}, {sql_quote(s3.access_key)}, "
+                    f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                    f"SETTINGS {_S3_READ_SETTINGS}",
+                    "CSV",
+                )
+                mem_rows = int(mem_count_raw.strip() or "0")
+                tx_rows = int(tx_count_raw.strip() or "0")
+                logger.info(
+                    "S3 restore (replace=True): verified snapshots "
+                    "(memories_rows=%d, transcripts_rows=%d)",
+                    mem_rows,
+                    tx_rows,
+                )
+            except Exception as exc:
+                safe_err = _redact_s3_secrets(str(exc), s3)
+                logger.error(
+                    "S3 restore aborted before TRUNCATE (snapshot unreadable): %s", safe_err
+                )
+                raise S3OperationError(
+                    f"S3 restore aborted before TRUNCATE (snapshot unreadable): {safe_err}"
+                ) from exc
+
+            logger.info(
+                "S3 restore (replace=True): truncating %s.memories and %s.transcripts",
+                self.db_name,
+                self.db_name,
+            )
             await self._sessions.query(f"TRUNCATE TABLE {self.db_name}.memories", "CSV")
             await self._sessions.query(f"TRUNCATE TABLE {self.db_name}.transcripts", "CSV")
-        await self._sessions.query(
-            f"INSERT INTO {self.db_name}.memories "
-            f"SELECT * FROM s3({sql_quote(mem_url)}, {sql_quote(s3.access_key)}, "
-            f"{sql_quote(s3.secret_key)}, 'Parquet')",
-            "CSV",
-        )
-        await self._sessions.query(
-            f"INSERT INTO {self.db_name}.transcripts "
-            f"SELECT * FROM s3({sql_quote(tx_url)}, {sql_quote(s3.access_key)}, "
-            f"{sql_quote(s3.secret_key)}, 'Parquet')",
-            "CSV",
-        )
+
+            try:
+                logger.info(
+                    "S3 restore (replace): importing %s.memories <- %s", self.db_name, mem_url
+                )
+                step_start = time.monotonic()
+                await self._sessions.query(
+                    f"INSERT INTO {self.db_name}.memories "
+                    f"SELECT * FROM s3({sql_quote(mem_url)}, {sql_quote(s3.access_key)}, "
+                    f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                    f"SETTINGS {_S3_READ_SETTINGS}",
+                    "CSV",
+                )
+                logger.info(
+                    "S3 restore (replace): imported %s.memories in %.2fs",
+                    self.db_name,
+                    time.monotonic() - step_start,
+                )
+
+                logger.info(
+                    "S3 restore (replace): importing %s.transcripts <- %s", self.db_name, tx_url
+                )
+                step_start = time.monotonic()
+                await self._sessions.query(
+                    f"INSERT INTO {self.db_name}.transcripts "
+                    f"SELECT * FROM s3({sql_quote(tx_url)}, {sql_quote(s3.access_key)}, "
+                    f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                    f"SETTINGS {_S3_READ_SETTINGS}",
+                    "CSV",
+                )
+                logger.info(
+                    "S3 restore (replace): imported %s.transcripts in %.2fs (total %.2fs)",
+                    self.db_name,
+                    time.monotonic() - step_start,
+                    time.monotonic() - total_start,
+                )
+            except Exception as exc:
+                safe_err = _redact_s3_secrets(str(exc), s3)
+                logger.error("S3 restore failed: %s", safe_err)
+                raise S3OperationError(f"S3 restore failed: {safe_err}") from exc
+        else:
+            mem_count_sql = f"SELECT count() FROM {self.db_name}.memories"
+            tx_count_sql = f"SELECT count() FROM {self.db_name}.transcripts FINAL"
+            try:
+                mem_before = int((await self._sessions.query(mem_count_sql, "CSV")).strip() or "0")
+                tx_before = int((await self._sessions.query(tx_count_sql, "CSV")).strip() or "0")
+
+                logger.info(
+                    "S3 restore (append/anti-join): importing %s.memories <- %s (local=%d)",
+                    self.db_name,
+                    mem_url,
+                    mem_before,
+                )
+                step_start = time.monotonic()
+                await self._sessions.query(
+                    f"INSERT INTO {self.db_name}.memories "
+                    f"SELECT s.* "
+                    f"FROM s3({sql_quote(mem_url)}, {sql_quote(s3.access_key)}, "
+                    f"{sql_quote(s3.secret_key)}, 'Parquet') AS s "
+                    f"LEFT ANTI JOIN (SELECT id FROM {self.db_name}.memories) AS m "
+                    f"ON s.id = m.id "
+                    f"LIMIT 1 BY s.id "
+                    f"SETTINGS {_S3_READ_SETTINGS}",
+                    "CSV",
+                )
+                mem_after = int((await self._sessions.query(mem_count_sql, "CSV")).strip() or "0")
+                logger.info(
+                    "S3 restore (append/anti-join): %s.memories +%d new (total=%d) in %.2fs",
+                    self.db_name,
+                    mem_after - mem_before,
+                    mem_after,
+                    time.monotonic() - step_start,
+                )
+
+                logger.info(
+                    "S3 restore (append/anti-join): importing %s.transcripts <- %s (local=%d)",
+                    self.db_name,
+                    tx_url,
+                    tx_before,
+                )
+                step_start = time.monotonic()
+                await self._sessions.query(
+                    f"INSERT INTO {self.db_name}.transcripts "
+                    f"SELECT s.* "
+                    f"FROM s3({sql_quote(tx_url)}, {sql_quote(s3.access_key)}, "
+                    f"{sql_quote(s3.secret_key)}, 'Parquet') AS s "
+                    f"LEFT ANTI JOIN ("
+                    f"SELECT source, agent, conversation_id, entry_id "
+                    f"FROM {self.db_name}.transcripts FINAL"
+                    f") AS t "
+                    f"ON s.source = t.source "
+                    f"AND s.agent = t.agent "
+                    f"AND s.conversation_id = t.conversation_id "
+                    f"AND s.entry_id = t.entry_id "
+                    f"LIMIT 1 BY s.source, s.agent, s.conversation_id, s.entry_id "
+                    f"SETTINGS {_S3_READ_SETTINGS}",
+                    "CSV",
+                )
+                tx_after = int((await self._sessions.query(tx_count_sql, "CSV")).strip() or "0")
+                logger.info(
+                    "S3 restore (append/anti-join): %s.transcripts +%d new "
+                    "(total=%d) in %.2fs (total %.2fs)",
+                    self.db_name,
+                    tx_after - tx_before,
+                    tx_after,
+                    time.monotonic() - step_start,
+                    time.monotonic() - total_start,
+                )
+            except Exception as exc:
+                safe_err = _redact_s3_secrets(str(exc), s3)
+                logger.error("S3 restore failed: %s", safe_err)
+                raise S3OperationError(f"S3 restore failed: {safe_err}") from exc
+
         return {
             "status": "restored",
             "replace": replace,

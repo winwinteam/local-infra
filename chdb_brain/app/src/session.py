@@ -67,6 +67,11 @@ class ChDBSessionManager:
             f"SET max_bytes_before_external_sort = {spill}",
             f"SET max_bytes_before_external_group_by = {spill}",
             "SET use_uncompressed_cache = 0",
+            "SET s3_retry_attempts = 2",
+            "SET s3_connect_timeout_ms = 2000",
+            "SET s3_request_timeout_ms = 15000",
+            "SET s3_max_single_read_retries = 1",
+            "SET s3_max_unexpected_write_error_retries = 1",
         ):
             with contextlib.suppress(Exception):
                 session.query(stmt, "CSV")

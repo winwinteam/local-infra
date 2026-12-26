@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from .config import S3OperationError, S3UnavailableError
 from .models import (
     BackupResponse,
     ErrorResponse,
@@ -23,6 +25,8 @@ from .openapi import QueryParamSpec, api_doc
 
 if TYPE_CHECKING:
     from .service import BrainService
+
+logger = logging.getLogger(__name__)
 
 
 def create_rest_routes(service: BrainService) -> list[Route]:
@@ -150,7 +154,11 @@ def create_rest_routes(service: BrainService) -> list[Route]:
     @api_doc(
         tags=["Backup"],
         response_model=BackupResponse,
-        error_responses={400: ("S3 backup is not configured", ErrorResponse)},
+        error_responses={
+            400: ("S3 backup is not configured", ErrorResponse),
+            502: ("S3/RustFS snapshot operation failed", ErrorResponse),
+            503: ("S3/RustFS endpoint is unreachable", ErrorResponse),
+        },
     )
     async def api_backup(_request: Request) -> JSONResponse:
         """Export memories and transcripts as Parquet snapshots to S3/RustFS.
@@ -158,32 +166,50 @@ def create_rest_routes(service: BrainService) -> list[Route]:
         Writes ``memories.parquet`` and ``transcripts.parquet`` via ClickHouse's
         ``s3()`` table function with ``s3_truncate_on_insert = 1``.
         """
+        logger.info("POST /api/backup requested")
         try:
             return JSONResponse(await service.backup(), status_code=200)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        except S3UnavailableError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=503)
+        except S3OperationError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
 
     @api_doc(
         tags=["Backup"],
         response_model=RestoreResponse,
         query_params=[QueryParamSpec("replace", param_type="boolean", default=False)],
-        error_responses={400: ("S3 backup is not configured", ErrorResponse)},
+        error_responses={
+            400: ("S3 backup is not configured", ErrorResponse),
+            502: ("S3/RustFS snapshot operation failed", ErrorResponse),
+            503: ("S3/RustFS endpoint is unreachable", ErrorResponse),
+        },
     )
     async def api_restore(request: Request) -> JSONResponse:
         """Restore memories and transcripts from S3/RustFS Parquet snapshots.
 
-        Appends snapshot rows by default, or truncates both tables first when
-        ``replace=true``.
+        By default (``replace=false``), restores only missing rows idempotently
+        via ``LEFT ANTI JOIN`` (append-only: preserves existing local rows and
+        avoids duplicates). When ``replace=true``, verifies both Parquet
+        snapshots are readable, then truncates both tables before importing
+        (for disaster-recovery resets).
 
         Query Params:
-            replace: When ``true``, truncates ``memories`` and ``transcripts``
-                before importing Parquet snapshots.
+            replace: When ``true``, verifies snapshots and truncates
+                ``memories`` and ``transcripts`` before importing. Leave
+                ``false`` (default) for idempotent append-only restore.
         """
         replace = request.query_params.get("replace", "false").lower() == "true"
+        logger.info("POST /api/restore?replace=%s requested", replace)
         try:
             return JSONResponse(await service.restore(replace=replace), status_code=200)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        except S3UnavailableError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=503)
+        except S3OperationError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
 
     return [
         Route("/healthz", healthz, methods=["GET"]),

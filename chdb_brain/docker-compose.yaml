@@ -23,7 +23,7 @@ services:
     mem_limit: ${CHDB_BRAIN_MEM_LIMIT}
     volumes:
       # `:Z` relabels the bind mount for SELinux under rootless Podman.
-      - './data:${CHDB_BRAIN_DATA_DIR}:Z'
+      - '${CHDB_BRAIN_HOST_DATA_DIR:-./data}:${CHDB_BRAIN_DATA_DIR}:Z'
     environment:
       - TZ=${TZ}
       - MALLOC_ARENA_MAX=2
