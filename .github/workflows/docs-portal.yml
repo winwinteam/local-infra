@@ -1,0 +1,181 @@
+name: local-infra Docs Portal
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "*/docs/**"
+      - "chdb_brain/app/**"
+      - "chdb_brain/scripts/build_scalar_docs.py"
+      - "docs-portal/**"
+      - ".github/workflows/docs-portal.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "*/docs/**"
+      - "chdb_brain/app/**"
+      - "chdb_brain/scripts/build_scalar_docs.py"
+      - "docs-portal/**"
+      - ".github/workflows/docs-portal.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: docs-portal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-portal:
+    name: Build Unified Docs Portal (Scalar + Guides)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight portal dependencies
+        run: python -m pip install --no-cache-dir pydantic starlette markdown
+
+      - name: Build unified portal
+        run: python docs-portal/scripts/build_portal.py --out docs-portal/public
+
+      - name: Validate portal output
+        run: |
+          python - <<'EOF'
+          import json
+          from pathlib import Path
+
+          out = Path("docs-portal/public")
+          for rel in (
+              "index.html",
+              "404.html",
+              ".nojekyll",
+              "_headers",
+              "api/index.html",
+              "specs/chdb-brain.openapi.json",
+              "guides/chdb_brain/architecture.html",
+              "guides/langfuse/export_OTEL.html",
+          ):
+              assert (out / rel).is_file(), f"Missing {rel}"
+
+          spec = json.loads((out / "specs" / "chdb-brain.openapi.json").read_text(encoding="utf-8"))
+          assert spec["openapi"] == "3.1.0", spec["openapi"]
+          schemas = spec["components"]["schemas"]
+
+          def check_refs(node):
+              if isinstance(node, dict):
+                  if "$ref" in node:
+                      ref = node["$ref"]
+                      assert ref.startswith("#/components/schemas/"), ref
+                      assert ref.split("/")[-1] in schemas, f"Broken $ref: {ref}"
+                  for v in node.values():
+                      check_refs(v)
+              elif isinstance(node, list):
+                  for item in node:
+                      check_refs(item)
+
+          check_refs(spec)
+
+          api_html = (out / "api" / "index.html").read_text(encoding="utf-8")
+          assert "@scalar/api-reference" in api_html
+          assert "../specs/chdb-brain.openapi.json" in api_html
+          print("Validated unified docs portal and OpenAPI 3.1 spec.")
+          EOF
+
+      - name: Upload built portal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-infra-docs-portal
+          path: docs-portal/public
+          include-hidden-files: true
+
+  deploy-github-pages:
+    name: Deploy to GitHub Pages
+    needs: build-portal
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download built portal artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: local-infra-docs-portal
+          path: docs-portal/public
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs-portal/public
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  deploy-cloudflare:
+    name: Build & Deploy to Cloudflare Workers Static Assets
+    needs: build-portal
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CF_SEND_TELEMETRY: "false"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download built portal artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: local-infra-docs-portal
+          path: docs-portal/public
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Cloudflare CLI and Vite dependencies
+        working-directory: docs-portal
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build Workers Static Assets bundle
+        working-directory: docs-portal
+        run: npx cf build
+
+      - name: Dry-run deploy
+        working-directory: docs-portal
+        run: npx cf deploy --prebuilt --dry-run
+
+      - name: Deploy to Cloudflare Workers
+        if: ${{ github.event_name != 'pull_request' }}
+        working-directory: docs-portal
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "CLOUDFLARE_API_TOKEN secret not set; skipping Cloudflare deploy."
+            exit 0
+          fi
+          npx cf deploy --prebuilt

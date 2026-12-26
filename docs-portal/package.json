@@ -1,0 +1,20 @@
+{
+  "name": "local-infra-docs-portal",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "build:portal": "python3 scripts/build_portal.py --out public",
+    "dev": "cf dev",
+    "build": "npm run build:portal && cf build",
+    "deploy": "npm run build && cf deploy --prebuilt",
+    "deploy:dry-run": "npm run build && cf deploy --prebuilt --dry-run"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.0",
+    "cf": "latest",
+    "vite": "^6.0.0"
+  }
+}
