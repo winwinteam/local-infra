@@ -76,6 +76,11 @@ elif [ "${1:-}" = "--version" ]; then
     exit 0
 fi
 
+if [ "${CHDB_CONSOLIDATE_ACTIVE:-}" = "1" ]; then
+    echo "{}"
+    exit 0
+fi
+
 # ------------------------------------------------------------------------------
 # 1. Environment Loading (CWD .env or local-infra langfuse .env as SSOT)
 # ------------------------------------------------------------------------------
