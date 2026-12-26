@@ -529,9 +529,216 @@ def _http_json(
 
 
 def _sql_query(url: str, sql: str) -> list[dict[str, Any]]:
-    # Use the read-only query endpoint via MCP or REST if available; fallback to empty.
-    # For standalone script simplicity, call /api/consolidation/state when reading state.
-    return []
+    """Run a read-only SQL query via ``brain_query.py`` (MCP ``brain_query``)."""
+    import sys
+
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    from brain_query import brain_query
+
+    raw = brain_query(url, sql, output_format="JSONEachRow")
+    rows: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if line:
+            rows.append(json.loads(line))
+    return rows
+
+
+def _sql_lit(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def _fetch_state_map(url: str, source: str) -> dict[str, dict[str, Any]]:
+    qs = urllib.parse.urlencode({"source": source})
+    payload = _http_json(f"{url.rstrip('/')}/api/consolidation/state?{qs}", timeout=30)
+    states = payload.get("states", []) if isinstance(payload, dict) else []
+    return {str(s["conversation_id"]): s for s in states if s.get("conversation_id")}
+
+
+def _fetch_candidates(
+    url: str,
+    *,
+    source: str,
+    min_age_minutes: int,
+    since_days: int,
+    conversation_ids: list[str],
+    max_attempts: int,
+    consolidate_ids: set[str],
+    state_map: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    filters = [
+        f"source = {_sql_lit(source)}",
+        "conversation_id != 'history'",
+        "role IN ('USER_INPUT', 'PLANNER_RESPONSE')",
+    ]
+    if conversation_ids:
+        in_list = ", ".join(_sql_lit(cid) for cid in conversation_ids)
+        filters.append(f"conversation_id IN ({in_list})")
+    if since_days > 0:
+        filters.append(f"event_at >= now64(3, 'UTC') - INTERVAL {int(since_days)} DAY")
+    having = f"HAVING max(event_at) <= now64(3, 'UTC') - INTERVAL {int(min_age_minutes)} MINUTE"
+    if conversation_ids:
+        having = ""
+    sql = (
+        "SELECT conversation_id, agent, any(workspace) AS workspace, "
+        "toString(max(event_at)) AS max_event_at, "
+        "max(toUInt32OrZero(extract(entry_id, '^(?:step|line)-([0-9]+)'))) AS max_step "
+        "FROM brain.transcripts FINAL "
+        f"WHERE {' AND '.join(filters)} "
+        "GROUP BY conversation_id, agent "
+        f"{having} "
+        "ORDER BY max_event_at DESC"
+    )
+    rows = _sql_query(url, sql)
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        cid = str(row.get("conversation_id", ""))
+        if not cid or cid in consolidate_ids:
+            continue
+        state = state_map.get(cid)
+        if state:
+            if state.get("status") == "failed" and int(state.get("attempts", 0)) >= max_attempts:
+                continue
+            last_ev = str(state.get("last_event_at", "1970-01-01 00:00:00.000"))
+            last_st = int(state.get("last_step_index", 0))
+            max_ev = str(row.get("max_event_at", ""))
+            max_st = int(row.get("max_step", 0))
+            if (max_ev, max_st) <= (last_ev, last_st):
+                continue
+            row["last_event_at"] = last_ev
+            row["last_step_index"] = last_st
+            row["prev_attempts"] = int(state.get("attempts", 0))
+        else:
+            row["last_event_at"] = "1970-01-01 00:00:00.000"
+            row["last_step_index"] = 0
+            row["prev_attempts"] = 0
+        candidates.append(row)
+    return candidates
+
+
+def _fetch_turns(
+    url: str,
+    *,
+    source: str,
+    conversation_id: str,
+    last_event_at: str,
+    last_step_index: int,
+) -> list[dict[str, Any]]:
+    sql = (
+        "SELECT entry_id, role, workspace, content, toString(event_at) AS event_at, "
+        "toUInt32OrZero(extract(entry_id, '^(?:step|line)-([0-9]+)')) AS step_n "
+        "FROM brain.transcripts FINAL "
+        f"WHERE source = {_sql_lit(source)} "
+        f"AND conversation_id = {_sql_lit(conversation_id)} "
+        "AND role IN ('USER_INPUT', 'PLANNER_RESPONSE') "
+        f"AND (toString(event_at) > {_sql_lit(last_event_at)} "
+        f"OR (toString(event_at) = {_sql_lit(last_event_at)} AND "
+        f"toUInt32OrZero(extract(entry_id, '^(?:step|line)-([0-9]+)')) > {int(last_step_index)})) "
+        "ORDER BY event_at ASC, step_n ASC"
+    )
+    rows = _sql_query(url, sql)
+    turns: list[dict[str, Any]] = []
+    for row in rows:
+        role = str(row.get("role", ""))
+        text = clean_turn_text(role, str(row.get("content", "")))
+        if not text:
+            continue
+        turns.append(
+            {
+                "role": role,
+                "text": text,
+                "event_at": str(row.get("event_at", "")),
+                "step_n": int(row.get("step_n", 0)),
+                "workspace": str(row.get("workspace", "")),
+            }
+        )
+    return turns
+
+
+def _fetch_existing_memories(url: str, workspace: str) -> list[dict[str, Any]]:
+    params = {"limit": "30"}
+    if workspace:
+        params["workspace"] = workspace
+    qs = urllib.parse.urlencode(params)
+    payload = _http_json(f"{url.rstrip('/')}/api/memories?{qs}", timeout=30)
+    mems = payload.get("memories", []) if isinstance(payload, dict) else []
+    return [m for m in mems if isinstance(m, dict)]
+
+
+def _upsert_state(url: str, payload: dict[str, Any]) -> None:
+    _http_json(f"{url.rstrip('/')}/api/consolidation/state", method="POST", payload=payload)
+
+
+def _post_memories_and_advance(
+    url: str,
+    *,
+    source: str,
+    agent: str,
+    conversation_id: str,
+    model: str,
+    staged: dict[str, Any],
+) -> tuple[int, int]:
+    memories = staged.get("memories", [])
+    written = 0
+    deduped = 0
+    for mem in memories:
+        body = {
+            "source": source,
+            "agent": agent,
+            "workspace": mem.get("workspace", ""),
+            "category": mem.get("category", "note"),
+            "title": mem.get("title", ""),
+            "content": mem.get("content", ""),
+            "tags": mem.get("tags", []),
+            "origin": "consolidator",
+            "dedup_key": mem.get("dedup_key", ""),
+            "metadata": {
+                "source_conversation_id": conversation_id,
+                "consolidated_up_to_step": staged.get("last_step_index", 0),
+                "model": model,
+                "prompt_version": PROMPT_VERSION,
+                "supersedes_id": mem.get("supersedes_id"),
+            },
+        }
+        resp = _http_json(f"{url.rstrip('/')}/api/memories", method="POST", payload=body)
+        if resp.get("deduplicated"):
+            deduped += 1
+        else:
+            written += 1
+        sup_id = mem.get("supersedes_id")
+        if sup_id and resp.get("id"):
+            try:
+                _http_json(
+                    f"{url.rstrip('/')}/api/memories/{sup_id}/supersede",
+                    method="POST",
+                    payload={
+                        "superseded_by": str(resp["id"]),
+                        "workspace": mem.get("workspace", ""),
+                    },
+                )
+            except urllib.error.HTTPError:
+                pass
+    status = "ok" if memories else "empty"
+    _upsert_state(
+        url,
+        {
+            "source": source,
+            "agent": agent,
+            "conversation_id": conversation_id,
+            "last_event_at": staged["last_event_at"],
+            "last_step_index": int(staged["last_step_index"]),
+            "status": status,
+            "attempts": int(staged.get("attempts", 1)),
+            "memories_created": written,
+            "model": model,
+            "prompt_version": PROMPT_VERSION,
+            "last_error": "",
+        },
+    )
+    clear_staging(conversation_id)
+    return written, deduped
 
 
 def _load_consolidate_ids_from_sqlite(gemini_dir: Path, project_id: str) -> set[str]:
@@ -588,8 +795,182 @@ def main(argv: list[str] | None = None) -> int:
             summary["elapsed_sec"] = round(time.monotonic() - start, 2)
             print(json.dumps(summary))
             return 0
-    ensure_empty_cwd()
-    ensure_consolidate_project()
+    empty_cwd = ensure_empty_cwd()
+    project_id = ensure_consolidate_project()
+    consolidate_ids = _load_consolidate_ids_from_sqlite(Path.home() / ".gemini", project_id)
+    state_map = _fetch_state_map(args.url, args.source)
+    candidates = _fetch_candidates(
+        args.url,
+        source=args.source,
+        min_age_minutes=args.min_age_minutes,
+        since_days=args.since_days,
+        conversation_ids=args.conversation_id,
+        max_attempts=args.max_attempts,
+        consolidate_ids=consolidate_ids,
+        state_map=state_map,
+    )
+    summary["convs_candidate"] = len(candidates)
+    batch_max_bytes = max(4096, int(args.batch_max_kb) * 1024)
+    schema_path = Path(args.schema)
+
+    for cand in candidates[: max(0, int(args.max_convs))]:
+        cid = str(cand["conversation_id"])
+        agent = str(cand.get("agent", "agy-cli"))
+        workspace = str(cand.get("workspace", ""))
+        prev_attempts = int(cand.get("prev_attempts", 0))
+
+        # Replay staged extraction if present (0 LLM calls)
+        staged = load_staging(cid)
+        if staged is not None and not args.dry_run:
+            try:
+                w, d = _post_memories_and_advance(
+                    args.url,
+                    source=args.source,
+                    agent=agent,
+                    conversation_id=cid,
+                    model=args.model,
+                    staged=staged,
+                )
+                summary["memories_written"] += w
+                summary["memories_deduplicated"] += d
+                if staged.get("memories"):
+                    summary["convs_processed"] += 1
+                else:
+                    summary["convs_empty"] += 1
+            except Exception as exc:  # noqa: BLE001
+                summary["convs_failed"] += 1
+                _upsert_state(
+                    args.url,
+                    {
+                        "source": args.source,
+                        "agent": agent,
+                        "conversation_id": cid,
+                        "last_event_at": cand["last_event_at"],
+                        "last_step_index": int(cand["last_step_index"]),
+                        "status": "failed",
+                        "attempts": prev_attempts + 1,
+                        "memories_created": 0,
+                        "model": args.model,
+                        "prompt_version": PROMPT_VERSION,
+                        "last_error": str(exc)[:300],
+                    },
+                )
+            continue
+
+        turns = _fetch_turns(
+            args.url,
+            source=args.source,
+            conversation_id=cid,
+            last_event_at=str(cand["last_event_at"]),
+            last_step_index=int(cand["last_step_index"]),
+        )
+        if not turns:
+            summary["convs_skipped"] += 1
+            continue
+        # Secondary sentinel exclusion (first USER_INPUT starts with [chdb-consolidate])
+        first_user = next((t["text"] for t in turns if t["role"] == "USER_INPUT"), "")
+        if first_user.startswith(CONSOLIDATE_SENTINEL):
+            summary["convs_skipped"] += 1
+            continue
+
+        last_ev = turns[-1]["event_at"]
+        last_st = turns[-1]["step_n"]
+        num_responses = sum(1 for t in turns if t["role"] == "PLANNER_RESPONSE")
+        total_chars = sum(len(t["text"]) for t in turns)
+        if num_responses < 2 or total_chars < 400:
+            summary["convs_skipped"] += 1
+            if not args.dry_run:
+                _upsert_state(
+                    args.url,
+                    {
+                        "source": args.source,
+                        "agent": agent,
+                        "conversation_id": cid,
+                        "last_event_at": last_ev,
+                        "last_step_index": last_st,
+                        "status": "skipped",
+                        "attempts": 0,
+                        "memories_created": 0,
+                        "model": args.model,
+                        "prompt_version": PROMPT_VERSION,
+                        "last_error": "",
+                    },
+                )
+            continue
+
+        if args.dry_run:
+            summary["convs_processed"] += 1
+            continue
+
+        try:
+            existing_mems = _fetch_existing_memories(args.url, workspace)
+            valid_sup_ids = {
+                str(m["id"])
+                for m in existing_mems
+                if m.get("origin") == "consolidator" and m.get("id")
+            }
+            chunks = chunk_conversation_turns(cid, turns, batch_max_bytes)
+            extracted: list[dict[str, Any]] = []
+            for chunk in chunks:
+                prompt = build_batch_prompt([(cid, chunk)], existing_mems, extracted)
+                data = invoke_agy(
+                    prompt,
+                    model=args.model,
+                    effort=args.effort,
+                    schema_path=schema_path,
+                    empty_cwd=empty_cwd,
+                    project_id=project_id,
+                )
+                validated = validate_extracted_memories(
+                    data.get("memories", []),
+                    allowed_conv_ids={cid},
+                    conv_workspaces={cid: workspace},
+                    valid_supersede_ids=valid_sup_ids,
+                    source=args.source,
+                )
+                extracted.extend(validated)
+            staged_payload = {
+                "conversation_id": cid,
+                "last_event_at": last_ev,
+                "last_step_index": last_st,
+                "attempts": prev_attempts + 1,
+                "prompt_version": PROMPT_VERSION,
+                "memories": extracted,
+            }
+            save_staging(cid, staged_payload)
+            w, d = _post_memories_and_advance(
+                args.url,
+                source=args.source,
+                agent=agent,
+                conversation_id=cid,
+                model=args.model,
+                staged=staged_payload,
+            )
+            summary["memories_written"] += w
+            summary["memories_deduplicated"] += d
+            if extracted:
+                summary["convs_processed"] += 1
+            else:
+                summary["convs_empty"] += 1
+        except Exception as exc:  # noqa: BLE001
+            summary["convs_failed"] += 1
+            _upsert_state(
+                args.url,
+                {
+                    "source": args.source,
+                    "agent": agent,
+                    "conversation_id": cid,
+                    "last_event_at": cand["last_event_at"],
+                    "last_step_index": int(cand["last_step_index"]),
+                    "status": "failed",
+                    "attempts": prev_attempts + 1,
+                    "memories_created": 0,
+                    "model": args.model,
+                    "prompt_version": PROMPT_VERSION,
+                    "last_error": str(exc)[:300],
+                },
+            )
+
     summary["elapsed_sec"] = round(time.monotonic() - start, 2)
     print(json.dumps(summary))
     return 0
