@@ -17,10 +17,77 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sqlite3
 import sys
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+
+def _normalize_workspace_uri(uri: str) -> str:
+    """Normalize a workspace URI or path to a decoded filesystem path."""
+    cleaned = uri.strip()
+    if cleaned.startswith("file://"):
+        cleaned = cleaned[len("file://") :]
+    return urllib.parse.unquote(cleaned).rstrip("/")
+
+
+def _load_workspace_map(gemini_dir: Path) -> dict[str, str]:
+    """Load conversation_id -> workspace path from summaries DB and history fallback."""
+    workspace_map: dict[str, str] = {}
+
+    db_path = gemini_dir / "conversation_summaries.db"
+    if db_path.is_file():
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+            rows = conn.execute(
+                "SELECT conversation_id, workspace_uris, project_id FROM conversation_summaries"
+            ).fetchall()
+            for conv_id, raw_uris, _project_id in rows:
+                if not conv_id or not raw_uris:
+                    continue
+                try:
+                    uris = json.loads(raw_uris) if isinstance(raw_uris, str) else raw_uris
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(uris, list) and uris and isinstance(uris[0], str):
+                    ws = _normalize_workspace_uri(uris[0])
+                    if ws:
+                        workspace_map[str(conv_id)] = ws
+        except sqlite3.Error as exc:
+            print(f"WARN: failed to read {db_path}: {exc}", file=sys.stderr)
+        finally:
+            if conn is not None:
+                conn.close()
+    else:
+        print(f"WARN: summaries DB not found: {db_path}", file=sys.stderr)
+
+    history_path = gemini_dir / "history.jsonl"
+    if history_path.is_file():
+        try:
+            with history_path.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    conv_id = str(rec.get("conversationId") or "").strip()
+                    raw_ws = str(rec.get("workspace") or rec.get("cwd") or "").strip()
+                    if conv_id and raw_ws and conv_id not in workspace_map:
+                        ws = _normalize_workspace_uri(raw_ws)
+                        if ws:
+                            workspace_map[conv_id] = ws
+        except OSError as exc:
+            print(f"WARN: failed to read {history_path}: {exc}", file=sys.stderr)
+
+    return workspace_map
 
 
 def _extract_text(obj: Any) -> str:
@@ -38,14 +105,21 @@ def _extract_text(obj: Any) -> str:
     return str(obj)
 
 
-def _collect_brain_transcripts(gemini_dir: Path, source: str, agent: str) -> list[dict[str, Any]]:
+def _collect_brain_transcripts(
+    gemini_dir: Path,
+    source: str,
+    agent: str,
+    workspace_map: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     brain_dir = gemini_dir / "brain"
     if not brain_dir.is_dir():
         return rows
 
+    ws_map = workspace_map if workspace_map is not None else _load_workspace_map(gemini_dir)
     for transcript_path in sorted(brain_dir.glob("*/.system_generated/logs/transcript.jsonl")):
         conv_id = transcript_path.parents[2].name
+        mapped_workspace = ws_map.get(conv_id, "")
         try:
             with transcript_path.open("r", encoding="utf-8", errors="replace") as f:
                 for idx, line in enumerate(f):
@@ -69,7 +143,9 @@ def _collect_brain_transcripts(gemini_dir: Path, source: str, agent: str) -> lis
                         if isinstance(rec, dict)
                         else ""
                     )
-                    workspace = str(rec.get("workspace") or "") if isinstance(rec, dict) else ""
+                    workspace = mapped_workspace or (
+                        str(rec.get("workspace") or "") if isinstance(rec, dict) else ""
+                    )
                     rows.append(
                         {
                             "source": source,
