@@ -86,6 +86,7 @@ def create_rest_routes(service: BrainService) -> list[Route]:
             QueryParamSpec("source", param_type="string", default=""),
             QueryParamSpec("agent", param_type="string", default=""),
             QueryParamSpec("workspace", param_type="string", default=""),
+            QueryParamSpec("category", param_type="string", default=""),
             QueryParamSpec("include_transcripts", param_type="boolean", default=False),
             QueryParamSpec("limit", param_type="integer", default=20),
         ],
@@ -94,14 +95,15 @@ def create_rest_routes(service: BrainService) -> list[Route]:
         """Search or list recent memories (and optionally mirrored transcripts).
 
         When ``q`` is supplied, performs case-insensitive substring matching on
-        ``content`` and ``title`` plus exact tag matching. Otherwise returns the
-        most recently created memories.
+        ``content`` and ``title`` plus case-insensitive exact tag matching. Otherwise
+        returns the most recently created memories.
 
         Query Params:
             q: Optional search term; omit to list recent memories.
             source: Filter by environment origin tag (e.g. ``host`` or ``vm``).
             agent: Filter by agent/provider tag (e.g. ``agy-cli``, ``claude``).
             workspace: Case-insensitive substring filter on workspace path.
+            category: Filter by memory category (e.g. ``fact``, ``decision``, ``fix``).
             include_transcripts: When ``true`` and ``q`` is set, also searches
                 deduplicated ``transcripts FINAL``.
             limit: Maximum rows returned (clamped between 1 and 200).
@@ -110,6 +112,7 @@ def create_rest_routes(service: BrainService) -> list[Route]:
         source = request.query_params.get("source", "")
         agent = request.query_params.get("agent", "")
         workspace = request.query_params.get("workspace", "")
+        category = request.query_params.get("category", "")
         include_transcripts = (
             request.query_params.get("include_transcripts", "false").lower() == "true"
         )
@@ -120,6 +123,7 @@ def create_rest_routes(service: BrainService) -> list[Route]:
                 source=source,
                 agent=agent,
                 workspace=workspace,
+                category=category,
                 include_transcripts=include_transcripts,
                 limit=limit,
             )

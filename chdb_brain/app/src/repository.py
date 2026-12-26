@@ -210,7 +210,7 @@ class BrainRepository:
         filters = [
             f"(positionCaseInsensitive(content, {q_lit}) > 0 "
             f"OR positionCaseInsensitive(title, {q_lit}) > 0 "
-            f"OR has(tags, {q_lit}))"
+            f"OR arrayExists(t -> lowerUTF8(t) = lowerUTF8({q_lit}), tags))"
         ]
         if source:
             filters.append(f"source = {sql_quote(source)}")
