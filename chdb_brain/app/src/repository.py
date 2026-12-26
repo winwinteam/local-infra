@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import re
 import socket
 import time
 import urllib.parse
@@ -75,9 +77,55 @@ def sql_str_array(values: list[str] | None) -> str:
     return "[" + ", ".join(sql_quote(str(v)) for v in values) + "]"
 
 
+_EPOCH_MS_RE = re.compile(r"^[0-9]{13}$")
+
+
+def _tokenize_query(query: str) -> list[str]:
+    """Split a search query into terms, dropping empty and 1-char tokens."""
+    raw = query.strip()
+    if not raw:
+        return []
+    tokens = [tok for tok in raw.split() if len(tok) > 1]
+    return tokens if tokens else [raw]
+
+
+def _required_token_matches(num_tokens: int) -> int:
+    """Require all tokens for N <= 3, or ceil(0.7 * N) when N > 3."""
+    if num_tokens <= 3:
+        return num_tokens
+    return math.ceil(0.7 * num_tokens)
+
+
+def _format_utc_ms(dt: datetime) -> str:
+    """Format a datetime as UTC ``YYYY-MM-DD HH:MM:SS.mmm``."""
+    return dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def _parse_event_ts(value: str) -> str | None:
+    """Parse an ISO-8601 string or 13-digit epoch-ms string into UTC ``DateTime64(3)`` text."""
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if _EPOCH_MS_RE.match(cleaned):
+        return _format_utc_ms(datetime.fromtimestamp(int(cleaned) / 1000.0, tz=UTC))
+    iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return _format_utc_ms(dt)
+
+
+def resolve_event_at(timestamp: str, source_mtime: str, ingested_at: str) -> str:
+    """Resolve ``event_at``: parsed ``timestamp`` -> ``source_mtime`` -> ``ingested_at``."""
+    return _parse_event_ts(timestamp) or _parse_event_ts(source_mtime) or ingested_at
+
+
 def utc_now_str() -> str:
     """Return the current UTC timestamp formatted for ``DateTime64(3, 'UTC')``."""
-    return datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    return _format_utc_ms(datetime.now(UTC))
 
 
 def parse_json_each_row(raw: str) -> list[dict[str, Any]]:
@@ -140,10 +188,31 @@ class BrainRepository:
                 workspace String,
                 content String,
                 timestamp String,
-                ingested_at DateTime64(3, 'UTC')
+                ingested_at DateTime64(3, 'UTC'),
+                event_at DateTime64(3, 'UTC') DEFAULT coalesce(
+                    multiIf(
+                        match(timestamp, '^[0-9]{13}$'),
+                        fromUnixTimestamp64Milli(toInt64(timestamp), 'UTC'),
+                        parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC')
+                    ),
+                    ingested_at
+                )
             )
             ENGINE = ReplacingMergeTree(ingested_at)
             ORDER BY (source, agent, conversation_id, entry_id)
+            """
+        )
+        session.query(
+            f"""
+            ALTER TABLE {db}.transcripts
+            ADD COLUMN IF NOT EXISTS event_at DateTime64(3, 'UTC') DEFAULT coalesce(
+                multiIf(
+                    match(timestamp, '^[0-9]{13}$'),
+                    fromUnixTimestamp64Milli(toInt64(timestamp), 'UTC'),
+                    parseDateTime64BestEffortOrNull(timestamp, 3, 'UTC')
+                ),
+                ingested_at
+            )
             """
         )
 
@@ -205,13 +274,47 @@ class BrainRepository:
         category: str = "",
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """Search ``memories`` by substring (content/title) or exact tag match."""
+        """Search ``memories`` with multi-term weighted relevance and slow recency decay."""
+        tokens = _tokenize_query(query)
         q_lit = sql_quote(query)
-        filters = [
-            f"(positionCaseInsensitive(content, {q_lit}) > 0 "
-            f"OR positionCaseInsensitive(title, {q_lit}) > 0 "
-            f"OR arrayExists(t -> lowerUTF8(t) = lowerUTF8({q_lit}), tags))"
-        ]
+        if tokens:
+            token_lits = [sql_quote(tok) for tok in tokens]
+            required = _required_token_matches(len(tokens))
+            match_exprs = [
+                f"if(positionCaseInsensitive(content, {lit}) > 0 "
+                f"OR positionCaseInsensitive(title, {lit}) > 0 "
+                f"OR arrayExists(t -> lowerUTF8(t) = lowerUTF8({lit}), tags), 1, 0)"
+                for lit in token_lits
+            ]
+            filters = [f"({' + '.join(match_exprs)}) >= {required}"]
+            title_hit = (
+                "greatest("
+                + ", ".join(
+                    f"if(positionCaseInsensitive(title, {lit}) > 0, 1.0, 0.0)" for lit in token_lits
+                )
+                + ")"
+            )
+            tag_hit = (
+                "greatest("
+                + ", ".join(
+                    f"if(arrayExists(t -> lowerUTF8(t) = lowerUTF8({lit}), tags), 1.0, 0.0)"
+                    for lit in token_lits
+                )
+                + ")"
+            )
+            tf_sum = " + ".join(
+                f"countSubstringsCaseInsensitive(content, {lit})" for lit in token_lits
+            )
+        else:
+            filters = [
+                f"(positionCaseInsensitive(content, {q_lit}) > 0 "
+                f"OR positionCaseInsensitive(title, {q_lit}) > 0 "
+                f"OR arrayExists(t -> lowerUTF8(t) = lowerUTF8({q_lit}), tags))"
+            ]
+            title_hit = f"if(positionCaseInsensitive(title, {q_lit}) > 0, 1.0, 0.0)"
+            tag_hit = f"if(arrayExists(t -> lowerUTF8(t) = lowerUTF8({q_lit}), tags), 1.0, 0.0)"
+            tf_sum = f"countSubstringsCaseInsensitive(content, {q_lit})"
+
         if source:
             filters.append(f"source = {sql_quote(source)}")
         if agent:
@@ -221,11 +324,19 @@ class BrainRepository:
         if category:
             filters.append(f"category = {sql_quote(category)}")
 
+        tf_norm = f"log2(1 + ({tf_sum})) / (1 + 0.25 * log2(1 + length(content) / 500.0))"
+        decay = (
+            "(0.5 + 0.5 * exp(-greatest(0, dateDiff('hour', created_at, now64(3, 'UTC'))) "
+            "/ (24.0 * 120.0) * ln(2)))"
+        )
+        score_expr = f"round((3.0 * {title_hit} + 2.5 * {tag_hit} + 1.0 * {tf_norm}) * {decay}, 4)"
+
         sql = (
-            f"SELECT id, source, agent, workspace, category, tags, title, content, created_at "
+            f"SELECT id, source, agent, workspace, category, tags, title, content, created_at, "
+            f"created_at AS event_ts, {score_expr} AS score "
             f"FROM {self.db_name}.memories "
             f"WHERE {' AND '.join(filters)} "
-            f"ORDER BY created_at DESC "
+            f"ORDER BY score DESC, created_at DESC "
             f"LIMIT {limit}"
         )
         return parse_json_each_row(await self._sessions.query(sql))
@@ -239,9 +350,23 @@ class BrainRepository:
         workspace: str = "",
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """Search deduplicated ``transcripts FINAL`` by case-insensitive substring."""
+        """Search deduplicated ``transcripts FINAL`` with weighted role/TF/recency ranking."""
+        tokens = _tokenize_query(query)
         q_lit = sql_quote(query)
-        filters = [f"positionCaseInsensitive(content, {q_lit}) > 0"]
+        if tokens:
+            token_lits = [sql_quote(tok) for tok in tokens]
+            required = _required_token_matches(len(tokens))
+            match_exprs = [
+                f"if(positionCaseInsensitive(content, {lit}) > 0, 1, 0)" for lit in token_lits
+            ]
+            filters = [f"({' + '.join(match_exprs)}) >= {required}"]
+            tf_sum = " + ".join(
+                f"countSubstringsCaseInsensitive(content, {lit})" for lit in token_lits
+            )
+        else:
+            filters = [f"positionCaseInsensitive(content, {q_lit}) > 0"]
+            tf_sum = f"countSubstringsCaseInsensitive(content, {q_lit})"
+
         if source:
             filters.append(f"source = {sql_quote(source)}")
         if agent:
@@ -249,12 +374,25 @@ class BrainRepository:
         if workspace:
             filters.append(f"positionCaseInsensitive(workspace, {sql_quote(workspace)}) > 0")
 
+        role_weight = (
+            "multiIf(role = 'PLANNER_RESPONSE', 3.0, role = 'GENERIC', 1.5, "
+            "role IN ('USER_INPUT', 'user'), 1.0, 0.5)"
+        )
+        tf_weight = f"log2(1 + ({tf_sum})) / (1 + 0.25 * log2(1 + length(content) / 500.0))"
+        recency_weight = (
+            "exp(-greatest(0, dateDiff('hour', event_at, now64(3, 'UTC'))) / (24.0 * 14.0) * ln(2))"
+        )
+
         sql = (
             f"SELECT source, agent, conversation_id, entry_id, role, workspace, "
-            f"substring(content, 1, 1000) AS content, timestamp "
+            f"substring(content, 1, 1000) AS content, timestamp, event_at AS event_ts, "
+            f"{role_weight} AS role_weight, "
+            f"{tf_weight} AS tf_weight, "
+            f"{recency_weight} AS recency_weight, "
+            f"round(role_weight * tf_weight * recency_weight, 4) AS score "
             f"FROM {self.db_name}.transcripts FINAL "
             f"WHERE {' AND '.join(filters)} "
-            f"ORDER BY ingested_at DESC "
+            f"ORDER BY score DESC, event_at DESC "
             f"LIMIT {limit}"
         )
         return parse_json_each_row(await self._sessions.query(sql))
@@ -309,14 +447,23 @@ class BrainRepository:
             f"{sql_quote(str(row.get('workspace', '')))}, "
             f"{sql_quote(str(row.get('content', '')))}, "
             f"{sql_quote(str(row.get('timestamp', '')))}, "
-            f"{sql_quote(now)}"
+            f"{sql_quote(now)}, "
+            f"{
+                sql_quote(
+                    resolve_event_at(
+                        str(row.get('timestamp', '')),
+                        str(row.get('source_mtime', '')),
+                        now,
+                    )
+                )
+            }"
             ")"
             for row in valid_rows
         ]
         sql = (
             f"INSERT INTO {self.db_name}.transcripts "
             "(source, agent, conversation_id, entry_id, role, workspace, "
-            "content, timestamp, ingested_at) "
+            "content, timestamp, ingested_at, event_at) "
             f"VALUES {', '.join(values_sql)}"
         )
         await self._sessions.query(sql, "CSV")

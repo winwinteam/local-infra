@@ -63,6 +63,8 @@ class MemoryItem(BaseModel):
     title: str = Field(description="Short title.")
     content: str = Field(description="Full stored memory text.")
     created_at: str = Field(description="UTC creation timestamp.")
+    score: float | None = Field(default=None, description="Weighted relevance score.")
+    event_ts: str | None = Field(default=None, description="Normalized UTC event timestamp.")
 
 
 class TranscriptItem(BaseModel):
@@ -76,6 +78,8 @@ class TranscriptItem(BaseModel):
     workspace: str = Field(description="Repository or workspace path.")
     content: str = Field(description="Truncated transcript entry content (up to 1000 chars).")
     timestamp: str = Field(description="Original event timestamp string.")
+    score: float | None = Field(default=None, description="Weighted relevance score.")
+    event_ts: str | None = Field(default=None, description="Normalized UTC event timestamp.")
 
 
 class MemorySearchResponse(BaseModel):
@@ -99,6 +103,7 @@ class TranscriptRowInput(BaseModel):
     workspace: str = Field(default="", description="Workspace path associated with the entry.")
     content: str = Field(default="", description="Entry text content.")
     timestamp: str = Field(default="", description="Original timestamp string.")
+    source_mtime: str = Field(default="", description="Optional source file mtime fallback.")
 
 
 class TranscriptIngestRequest(BaseModel):
