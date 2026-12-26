@@ -9,10 +9,13 @@ import gc
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 
 import chdb.session as chs
 
 from .config import BrainConfig
+
+_T = TypeVar("_T")
 
 
 class ChDBSessionManager:
@@ -111,6 +114,27 @@ class ChDBSessionManager:
         """
         async with self._lock:
             return await asyncio.to_thread(self._query_sync, sql, fmt)
+
+    async def run_locked(self, fn: Callable[[chs.Session], _T]) -> _T:
+        """Execute a synchronous callable with direct session access under one lock hold.
+
+        Use this for multi-statement atomic operations (e.g. ``dedup_key`` lookup
+        followed by ``INSERT``) because ``self._lock`` is non-reentrant and
+        calling :meth:`query` inside a locked section would deadlock.
+
+        Args:
+            fn: Synchronous callback receiving the open :class:`chdb.session.Session`.
+
+        Returns:
+            The value returned by ``fn``.
+        """
+        async with self._lock:
+
+            def _invoke() -> _T:
+                session = self._ensure_session_sync()
+                return fn(session)
+
+            return await asyncio.to_thread(_invoke)
 
     async def _idle_reaper(self) -> None:
         idle_sec = self._config.idle_close_sec

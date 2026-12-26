@@ -12,11 +12,15 @@ from starlette.routing import Route
 from .config import S3OperationError, S3UnavailableError
 from .models import (
     BackupResponse,
+    ConsolidationStateItem,
+    ConsolidationStateListResponse,
     ErrorResponse,
     HealthResponse,
     MemoryCreateRequest,
     MemoryCreateResponse,
     MemorySearchResponse,
+    MemorySupersedeRequest,
+    MemorySupersedeResponse,
     RestoreResponse,
     TranscriptIngestRequest,
     TranscriptIngestResponse,
@@ -75,8 +79,11 @@ def create_rest_routes(service: BrainService) -> list[Route]:
             category=str(body.get("category", "note")),
             tags=body.get("tags") or [],
             metadata=body.get("metadata") or {},
+            dedup_key=str(body.get("dedup_key", "")),
+            origin=str(body.get("origin", "manual")),
         )
-        return JSONResponse(saved, status_code=201)
+        status_code = 200 if saved.get("deduplicated") else 201
+        return JSONResponse(saved, status_code=status_code)
 
     @api_doc(
         tags=["Memories"],
@@ -88,6 +95,7 @@ def create_rest_routes(service: BrainService) -> list[Route]:
             QueryParamSpec("workspace", param_type="string", default=""),
             QueryParamSpec("category", param_type="string", default=""),
             QueryParamSpec("include_transcripts", param_type="boolean", default=False),
+            QueryParamSpec("include_superseded", param_type="boolean", default=False),
             QueryParamSpec("limit", param_type="integer", default=20),
         ],
     )
@@ -116,6 +124,9 @@ def create_rest_routes(service: BrainService) -> list[Route]:
         include_transcripts = (
             request.query_params.get("include_transcripts", "false").lower() == "true"
         )
+        include_superseded = (
+            request.query_params.get("include_superseded", "false").lower() == "true"
+        )
         limit = int(request.query_params.get("limit", "20"))
         if q:
             res = await service.search(
@@ -125,6 +136,7 @@ def create_rest_routes(service: BrainService) -> list[Route]:
                 workspace=workspace,
                 category=category,
                 include_transcripts=include_transcripts,
+                include_superseded=include_superseded,
                 limit=limit,
             )
             return JSONResponse(res)
@@ -133,8 +145,71 @@ def create_rest_routes(service: BrainService) -> list[Route]:
             source=source,
             agent=agent,
             workspace=workspace,
+            include_superseded=include_superseded,
         )
         return JSONResponse({"memories": recent})
+
+    @api_doc(
+        tags=["Memories"],
+        request_model=MemorySupersedeRequest,
+        response_model=MemorySupersedeResponse,
+        error_responses={
+            400: ("Missing superseded_by", ErrorResponse),
+            403: ("Origin or workspace policy rejected supersede", ErrorResponse),
+            404: ("Memory not found", ErrorResponse),
+        },
+    )
+    async def api_supersede_memory(request: Request) -> JSONResponse:
+        """Mark a consolidator-originated memory as superseded (admin REST only)."""
+        memory_id = str(request.path_params.get("memory_id", "")).strip()
+        body = await request.json()
+        superseded_by = str(body.get("superseded_by", "")).strip()
+        workspace = str(body.get("workspace", ""))
+        if not memory_id or not superseded_by:
+            return JSONResponse(
+                {"error": "memory_id and superseded_by are required"}, status_code=400
+            )
+        try:
+            res = await service.supersede(
+                memory_id, superseded_by=superseded_by, workspace=workspace
+            )
+            return JSONResponse(res, status_code=200)
+        except LookupError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+
+    @api_doc(
+        tags=["Consolidation"],
+        response_model=ConsolidationStateListResponse,
+        query_params=[
+            QueryParamSpec("source", param_type="string", default=""),
+            QueryParamSpec("agent", param_type="string", default=""),
+            QueryParamSpec("conversation_id", param_type="string", default=""),
+        ],
+    )
+    async def api_get_consolidation_state(request: Request) -> JSONResponse:
+        """List per-conversation consolidation watermark states."""
+        states = await service.get_consolidation_state(
+            source=request.query_params.get("source", ""),
+            agent=request.query_params.get("agent", ""),
+            conversation_id=request.query_params.get("conversation_id", ""),
+        )
+        return JSONResponse({"states": states})
+
+    @api_doc(
+        tags=["Consolidation"],
+        request_model=ConsolidationStateItem,
+        response_model=ConsolidationStateItem,
+        error_responses={400: ("Missing conversation_id", ErrorResponse)},
+    )
+    async def api_upsert_consolidation_state(request: Request) -> JSONResponse:
+        """Upsert a per-conversation consolidation watermark state."""
+        body = await request.json()
+        if not str(body.get("conversation_id", "")).strip():
+            return JSONResponse({"error": "conversation_id is required"}, status_code=400)
+        saved = await service.upsert_consolidation_state(body)
+        return JSONResponse(saved, status_code=200)
 
     @api_doc(
         tags=["Transcripts"],
@@ -219,6 +294,9 @@ def create_rest_routes(service: BrainService) -> list[Route]:
         Route("/healthz", healthz, methods=["GET"]),
         Route("/api/memories", api_create_memory, methods=["POST"]),
         Route("/api/memories", api_search_memories, methods=["GET"]),
+        Route("/api/memories/{memory_id}/supersede", api_supersede_memory, methods=["POST"]),
+        Route("/api/consolidation/state", api_get_consolidation_state, methods=["GET"]),
+        Route("/api/consolidation/state", api_upsert_consolidation_state, methods=["POST"]),
         Route("/api/ingest/transcripts", api_ingest_transcripts, methods=["POST"]),
         Route("/api/backup", api_backup, methods=["POST"]),
         Route("/api/restore", api_restore, methods=["POST"]),

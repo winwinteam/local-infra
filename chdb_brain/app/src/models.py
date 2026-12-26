@@ -36,6 +36,10 @@ class MemoryCreateRequest(BaseModel):
     metadata: dict[str, Any] = Field(
         default_factory=dict, description="Optional structured JSON metadata."
     )
+    dedup_key: str = Field(
+        default="", description="Optional idempotency key for atomic deduplication."
+    )
+    origin: str = Field(default="manual", description="Provenance tag: 'manual' or 'consolidator'.")
 
 
 class MemoryCreateResponse(BaseModel):
@@ -49,6 +53,10 @@ class MemoryCreateResponse(BaseModel):
     tags: list[str] = Field(description="Keyword tags attached to the memory.")
     title: str = Field(description="Short title of the memory.")
     created_at: str = Field(description="UTC creation timestamp (`YYYY-MM-DD HH:MM:SS.mmm`).")
+    origin: str = Field(default="manual", description="Provenance tag.")
+    deduplicated: bool = Field(
+        default=False, description="True if an existing row matched dedup_key."
+    )
 
 
 class MemoryItem(BaseModel):
@@ -63,8 +71,49 @@ class MemoryItem(BaseModel):
     title: str = Field(description="Short title.")
     content: str = Field(description="Full stored memory text.")
     created_at: str = Field(description="UTC creation timestamp.")
+    origin: str = Field(default="manual", description="Provenance tag ('manual' | 'consolidator').")
+    status: str = Field(default="active", description="Lifecycle status ('active' | 'superseded').")
+    superseded_by: str = Field(default="", description="ID of superseding memory, if any.")
     score: float | None = Field(default=None, description="Weighted relevance score.")
     event_ts: str | None = Field(default=None, description="Normalized UTC event timestamp.")
+
+
+class MemorySupersedeRequest(BaseModel):
+    """Payload for marking a consolidator memory as superseded."""
+
+    superseded_by: str = Field(description="ID of the replacement memory.")
+    workspace: str = Field(default="", description="Optional workspace guard.")
+
+
+class MemorySupersedeResponse(BaseModel):
+    """Confirmation of a memory supersede mutation."""
+
+    id: str = Field(description="ID of the superseded memory.")
+    status: str = Field(description="New lifecycle status (`superseded`).")
+    superseded_by: str = Field(description="ID of the replacement memory.")
+
+
+class ConsolidationStateItem(BaseModel):
+    """Per-conversation consolidation watermark and status row."""
+
+    source: str = Field(default="host")
+    agent: str = Field(default="agy-cli")
+    conversation_id: str
+    last_event_at: str = Field(default="1970-01-01 00:00:00.000")
+    last_step_index: int = Field(default=0)
+    status: str = Field(default="ok")
+    attempts: int = Field(default=0)
+    memories_created: int = Field(default=0)
+    model: str = Field(default="")
+    prompt_version: str = Field(default="")
+    last_error: str = Field(default="")
+    updated_at: str = Field(default="")
+
+
+class ConsolidationStateListResponse(BaseModel):
+    """List wrapper for consolidation watermark rows."""
+
+    states: list[ConsolidationStateItem]
 
 
 class TranscriptItem(BaseModel):
@@ -129,6 +178,9 @@ class BackupResponse(BaseModel):
     status: str = Field(description="Operation status (`backed_up`).")
     memories_url: str = Field(description="S3 URL of the `memories.parquet` snapshot.")
     transcripts_url: str = Field(description="S3 URL of the `transcripts.parquet` snapshot.")
+    consolidation_state_url: str = Field(
+        default="", description="S3 URL of the `consolidation_state.parquet` snapshot."
+    )
 
 
 class RestoreResponse(BaseModel):
@@ -138,6 +190,9 @@ class RestoreResponse(BaseModel):
     replace: bool = Field(description="Whether existing tables were truncated before restoring.")
     memories_url: str = Field(description="S3 URL of the `memories.parquet` snapshot.")
     transcripts_url: str = Field(description="S3 URL of the `transcripts.parquet` snapshot.")
+    consolidation_state_url: str = Field(
+        default="", description="S3 URL of the `consolidation_state.parquet` snapshot."
+    )
 
 
 class StatsCountRow(BaseModel):

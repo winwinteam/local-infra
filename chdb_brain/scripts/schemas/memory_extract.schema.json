@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "properties": {
+    "memories": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "conversation_id": { "type": "string" },
+          "title": { "type": "string", "maxLength": 120 },
+          "category": {
+            "type": "string",
+            "enum": ["fact", "decision", "fix", "preference", "note"]
+          },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string" },
+            "maxItems": 8
+          },
+          "content": { "type": "string", "maxLength": 2000 },
+          "supersedes_id": { "type": ["string", "null"] }
+        },
+        "required": ["conversation_id", "title", "category", "tags", "content"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["memories"],
+  "additionalProperties": false
+}

@@ -61,6 +61,8 @@ class BrainService:
         category: str = "note",
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        dedup_key: str = "",
+        origin: str = "manual",
     ) -> dict[str, Any]:
         """Persist a durable memory in ``brain.memories``."""
         return await self._repo.insert_memory(
@@ -72,6 +74,8 @@ class BrainService:
             category=category,
             tags=tags,
             metadata=metadata,
+            dedup_key=dedup_key,
+            origin=origin,
         )
 
     async def search(
@@ -83,6 +87,7 @@ class BrainService:
         workspace: str = "",
         category: str = "",
         include_transcripts: bool = False,
+        include_superseded: bool = False,
         limit: int = 20,
     ) -> dict[str, Any]:
         """Search memories and optionally mirrored transcripts."""
@@ -93,6 +98,7 @@ class BrainService:
             agent=agent,
             workspace=workspace,
             category=category,
+            include_superseded=include_superseded,
             limit=safe_limit,
         )
         result: dict[str, Any] = {"memories": memories}
@@ -113,6 +119,7 @@ class BrainService:
         source: str = "",
         agent: str = "",
         workspace: str = "",
+        include_superseded: bool = False,
     ) -> list[dict[str, Any]]:
         """List the most recent memories matching optional filters."""
         return await self._repo.recent_memories(
@@ -120,7 +127,41 @@ class BrainService:
             source=source,
             agent=agent,
             workspace=workspace,
+            include_superseded=include_superseded,
         )
+
+    async def supersede(
+        self,
+        memory_id: str,
+        *,
+        superseded_by: str,
+        workspace: str = "",
+    ) -> dict[str, Any]:
+        """Mark a consolidator-originated memory as superseded."""
+        return await self._repo.supersede_memory(
+            memory_id,
+            superseded_by=superseded_by,
+            require_origin="consolidator",
+            workspace=workspace,
+        )
+
+    async def get_consolidation_state(
+        self,
+        *,
+        source: str = "",
+        agent: str = "",
+        conversation_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Return consolidation watermark rows matching optional filters."""
+        return await self._repo.get_consolidation_state(
+            source=source,
+            agent=agent,
+            conversation_id=conversation_id,
+        )
+
+    async def upsert_consolidation_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Upsert a per-conversation consolidation watermark row."""
+        return await self._repo.upsert_consolidation_state(state)
 
     async def query(self, *, sql: str, output_format: str = "JSONEachRow") -> str:
         """Execute a read-only ClickHouse SQL query against chDB."""

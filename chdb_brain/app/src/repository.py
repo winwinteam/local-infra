@@ -171,10 +171,41 @@ class BrainRepository:
                 title String,
                 content String,
                 metadata String,
-                created_at DateTime64(3, 'UTC')
+                created_at DateTime64(3, 'UTC'),
+                dedup_key String DEFAULT '',
+                status LowCardinality(String) DEFAULT 'active',
+                superseded_by String DEFAULT '',
+                origin LowCardinality(String) DEFAULT 'manual'
             )
             ENGINE = MergeTree
             ORDER BY (source, agent, workspace, created_at, id)
+            """
+        )
+        for col_ddl in (
+            "dedup_key String DEFAULT ''",
+            "status LowCardinality(String) DEFAULT 'active'",
+            "superseded_by String DEFAULT ''",
+            "origin LowCardinality(String) DEFAULT 'manual'",
+        ):
+            session.query(f"ALTER TABLE {db}.memories ADD COLUMN IF NOT EXISTS {col_ddl}")
+        session.query(
+            f"""
+            CREATE TABLE IF NOT EXISTS {db}.consolidation_state (
+                source LowCardinality(String),
+                agent LowCardinality(String),
+                conversation_id String,
+                last_event_at DateTime64(3, 'UTC'),
+                last_step_index UInt32,
+                status LowCardinality(String),
+                attempts UInt16,
+                memories_created UInt32,
+                model LowCardinality(String),
+                prompt_version String,
+                last_error String,
+                updated_at DateTime64(3, 'UTC')
+            )
+            ENGINE = ReplacingMergeTree(updated_at)
+            ORDER BY (source, agent, conversation_id)
             """
         )
         session.query(
@@ -231,14 +262,24 @@ class BrainRepository:
         category: str = "note",
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        dedup_key: str = "",
+        origin: str = "manual",
     ) -> dict[str, Any]:
-        """Insert a durable memory row and return its summary metadata."""
+        """Insert a durable memory row and return its summary metadata.
+
+        When ``dedup_key`` is non-empty, the lookup and ``INSERT`` execute inside
+        a single :meth:`ChDBSessionManager.run_locked` critical section so
+        concurrent writers in this process cannot create duplicates.
+        """
         mem_id = str(uuid.uuid4())
         now = utc_now_str()
         meta_json = json.dumps(metadata or {}, ensure_ascii=False)
-        sql = (
+        clean_dedup = dedup_key.strip()
+        clean_origin = origin if origin in ("manual", "consolidator") else "manual"
+        insert_sql = (
             f"INSERT INTO {self.db_name}.memories "
-            f"(id, source, agent, workspace, category, tags, title, content, metadata, created_at) "
+            "(id, source, agent, workspace, category, tags, title, content, metadata, "
+            "created_at, dedup_key, status, superseded_by, origin) "
             f"VALUES ("
             f"{sql_quote(mem_id)}, "
             f"{sql_quote(source)}, "
@@ -249,10 +290,54 @@ class BrainRepository:
             f"{sql_quote(title)}, "
             f"{sql_quote(content)}, "
             f"{sql_quote(meta_json)}, "
-            f"{sql_quote(now)}"
+            f"{sql_quote(now)}, "
+            f"{sql_quote(clean_dedup)}, "
+            f"'active', "
+            f"'', "
+            f"{sql_quote(clean_origin)}"
             f")"
         )
-        await self._sessions.query(sql, "CSV")
+        if clean_dedup:
+            lookup_sql = (
+                f"SELECT id, source, agent, workspace, category, tags, title, created_at, origin "
+                f"FROM {self.db_name}.memories "
+                f"WHERE dedup_key = {sql_quote(clean_dedup)} "
+                f"LIMIT 1"
+            )
+
+            def _dedup_insert(session: chs.Session) -> dict[str, Any]:
+                existing = parse_json_each_row(str(session.query(lookup_sql, "JSONEachRow")))
+                if existing:
+                    row = existing[0]
+                    return {
+                        "id": str(row["id"]),
+                        "source": str(row.get("source", source)),
+                        "agent": str(row.get("agent", agent)),
+                        "workspace": str(row.get("workspace", workspace)),
+                        "category": str(row.get("category", category)),
+                        "tags": list(row.get("tags") or []),
+                        "title": str(row.get("title", title)),
+                        "created_at": str(row.get("created_at", now)),
+                        "origin": str(row.get("origin", clean_origin)),
+                        "deduplicated": True,
+                    }
+                session.query(insert_sql, "CSV")
+                return {
+                    "id": mem_id,
+                    "source": source,
+                    "agent": agent,
+                    "workspace": workspace,
+                    "category": category,
+                    "tags": tags or [],
+                    "title": title,
+                    "created_at": now,
+                    "origin": clean_origin,
+                    "deduplicated": False,
+                }
+
+            return await self._sessions.run_locked(_dedup_insert)
+
+        await self._sessions.query(insert_sql, "CSV")
         return {
             "id": mem_id,
             "source": source,
@@ -262,6 +347,8 @@ class BrainRepository:
             "tags": tags or [],
             "title": title,
             "created_at": now,
+            "origin": clean_origin,
+            "deduplicated": False,
         }
 
     async def search_memories(
@@ -272,6 +359,7 @@ class BrainRepository:
         agent: str = "",
         workspace: str = "",
         category: str = "",
+        include_superseded: bool = False,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """Search ``memories`` with multi-term weighted relevance and slow recency decay."""
@@ -323,6 +411,8 @@ class BrainRepository:
             filters.append(f"positionCaseInsensitive(workspace, {sql_quote(workspace)}) > 0")
         if category:
             filters.append(f"category = {sql_quote(category)}")
+        if not include_superseded:
+            filters.append("status = 'active'")
 
         tf_norm = f"log2(1 + ({tf_sum})) / (1 + 0.25 * log2(1 + length(content) / 500.0))"
         decay = (
@@ -333,6 +423,7 @@ class BrainRepository:
 
         sql = (
             f"SELECT id, source, agent, workspace, category, tags, title, content, created_at, "
+            f"origin, status, superseded_by, "
             f"created_at AS event_ts, {score_expr} AS score "
             f"FROM {self.db_name}.memories "
             f"WHERE {' AND '.join(filters)} "
@@ -404,9 +495,12 @@ class BrainRepository:
         source: str = "",
         agent: str = "",
         workspace: str = "",
+        include_superseded: bool = False,
     ) -> list[dict[str, Any]]:
         """Return the most recently created memories matching optional filters."""
         filters = ["1 = 1"]
+        if not include_superseded:
+            filters.append("status = 'active'")
         if source:
             filters.append(f"source = {sql_quote(source)}")
         if agent:
@@ -415,13 +509,131 @@ class BrainRepository:
             filters.append(f"positionCaseInsensitive(workspace, {sql_quote(workspace)}) > 0")
 
         sql = (
-            f"SELECT id, source, agent, workspace, category, tags, title, content, created_at "
+            f"SELECT id, source, agent, workspace, category, tags, title, content, created_at, "
+            f"origin, status, superseded_by "
             f"FROM {self.db_name}.memories "
             f"WHERE {' AND '.join(filters)} "
             f"ORDER BY created_at DESC "
             f"LIMIT {limit}"
         )
         return parse_json_each_row(await self._sessions.query(sql))
+
+    async def supersede_memory(
+        self,
+        memory_id: str,
+        *,
+        superseded_by: str,
+        require_origin: str = "consolidator",
+        workspace: str = "",
+    ) -> dict[str, Any]:
+        """Mark an existing memory as superseded by ``superseded_by``.
+
+        By default, only rows with ``origin = 'consolidator'`` may be superseded
+        (limiting prompt-injection blast radius).
+
+        Raises:
+            LookupError: If ``memory_id`` does not exist.
+            PermissionError: If origin or workspace constraints do not match.
+        """
+        lookup_sql = (
+            f"SELECT id, origin, workspace, status FROM {self.db_name}.memories "
+            f"WHERE id = {sql_quote(memory_id)} LIMIT 1"
+        )
+        rows = parse_json_each_row(await self._sessions.query(lookup_sql))
+        if not rows:
+            raise LookupError(f"Memory {memory_id} not found")
+        target = rows[0]
+        if require_origin and str(target.get("origin", "manual")) != require_origin:
+            raise PermissionError(
+                f"Cannot supersede memory {memory_id} with origin={target.get('origin')!r}"
+            )
+        if workspace and str(target.get("workspace", "")) != workspace:
+            raise PermissionError(f"Cannot supersede memory {memory_id}: workspace mismatch")
+        update_sql = (
+            f"ALTER TABLE {self.db_name}.memories "
+            f"UPDATE status = 'superseded', superseded_by = {sql_quote(superseded_by)} "
+            f"WHERE id = {sql_quote(memory_id)} "
+            f"SETTINGS mutations_sync = 1"
+        )
+        await self._sessions.query(update_sql, "CSV")
+        return {
+            "id": memory_id,
+            "status": "superseded",
+            "superseded_by": superseded_by,
+        }
+
+    async def get_consolidation_state(
+        self,
+        *,
+        source: str = "",
+        agent: str = "",
+        conversation_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Return rows from ``consolidation_state FINAL`` matching optional filters."""
+        filters = ["1 = 1"]
+        if source:
+            filters.append(f"source = {sql_quote(source)}")
+        if agent:
+            filters.append(f"agent = {sql_quote(agent)}")
+        if conversation_id:
+            filters.append(f"conversation_id = {sql_quote(conversation_id)}")
+        sql = (
+            f"SELECT source, agent, conversation_id, last_event_at, last_step_index, "
+            f"status, attempts, memories_created, model, prompt_version, last_error, updated_at "
+            f"FROM {self.db_name}.consolidation_state FINAL "
+            f"WHERE {' AND '.join(filters)} "
+            f"ORDER BY updated_at DESC"
+        )
+        return parse_json_each_row(await self._sessions.query(sql))
+
+    async def upsert_consolidation_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Insert a new version into ``consolidation_state`` (ReplacingMergeTree)."""
+        now = utc_now_str()
+        source = str(state.get("source", "host"))
+        agent = str(state.get("agent", "agy-cli"))
+        conversation_id = str(state.get("conversation_id", ""))
+        last_event_at = str(state.get("last_event_at", "1970-01-01 00:00:00.000"))
+        last_step_index = int(state.get("last_step_index", 0))
+        status = str(state.get("status", "ok"))
+        attempts = int(state.get("attempts", 0))
+        memories_created = int(state.get("memories_created", 0))
+        model = str(state.get("model", ""))
+        prompt_version = str(state.get("prompt_version", ""))
+        last_error = str(state.get("last_error", ""))
+        sql = (
+            f"INSERT INTO {self.db_name}.consolidation_state "
+            "(source, agent, conversation_id, last_event_at, last_step_index, status, "
+            "attempts, memories_created, model, prompt_version, last_error, updated_at) "
+            f"VALUES ("
+            f"{sql_quote(source)}, "
+            f"{sql_quote(agent)}, "
+            f"{sql_quote(conversation_id)}, "
+            f"{sql_quote(last_event_at)}, "
+            f"{last_step_index}, "
+            f"{sql_quote(status)}, "
+            f"{attempts}, "
+            f"{memories_created}, "
+            f"{sql_quote(model)}, "
+            f"{sql_quote(prompt_version)}, "
+            f"{sql_quote(last_error)}, "
+            f"{sql_quote(now)}"
+            f")"
+        )
+        await self._sessions.query(sql, "CSV")
+        return {
+            "source": source,
+            "agent": agent,
+            "conversation_id": conversation_id,
+            "last_event_at": last_event_at,
+            "last_step_index": last_step_index,
+            "status": status,
+            "attempts": attempts,
+            "memories_created": memories_created,
+            "model": model,
+            "prompt_version": prompt_version,
+            "last_error": last_error,
+            "updated_at": now,
+        }
 
     async def ingest_transcript_rows(self, rows: list[dict[str, Any]]) -> int:
         """Batch-insert transcript rows into ``transcripts``."""
@@ -534,7 +746,25 @@ class BrainRepository:
                 "CSV",
             )
             logger.info(
-                "S3 backup: exported %s.transcripts FINAL in %.2fs (total %.2fs)",
+                "S3 backup: exported %s.transcripts FINAL in %.2fs",
+                self.db_name,
+                time.monotonic() - step_start,
+            )
+
+            cs_url = s3.object_url("consolidation_state.parquet")
+            logger.info(
+                "S3 backup: exporting %s.consolidation_state FINAL -> %s", self.db_name, cs_url
+            )
+            step_start = time.monotonic()
+            await self._sessions.query(
+                f"INSERT INTO FUNCTION s3({sql_quote(cs_url)}, {sql_quote(s3.access_key)}, "
+                f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                f"SETTINGS {_S3_WRITE_SETTINGS} "
+                f"SELECT * FROM {self.db_name}.consolidation_state FINAL",
+                "CSV",
+            )
+            logger.info(
+                "S3 backup: exported %s.consolidation_state FINAL in %.2fs (total %.2fs)",
                 self.db_name,
                 time.monotonic() - step_start,
                 time.monotonic() - total_start,
@@ -544,7 +774,12 @@ class BrainRepository:
             logger.error("S3 backup failed: %s", safe_err)
             raise S3OperationError(f"S3 backup failed: {safe_err}") from exc
 
-        return {"status": "backed_up", "memories_url": mem_url, "transcripts_url": tx_url}
+        return {
+            "status": "backed_up",
+            "memories_url": mem_url,
+            "transcripts_url": tx_url,
+            "consolidation_state_url": cs_url,
+        }
 
     async def _common_s3_columns(self, table: str, url: str, s3: S3Config) -> list[str]:
         """Return ordered columns present in both the live table and the S3 Parquet snapshot."""
@@ -741,6 +976,46 @@ class BrainRepository:
                 safe_err = _redact_s3_secrets(str(exc), s3)
                 logger.error("S3 restore failed: %s", safe_err)
                 raise S3OperationError(f"S3 restore failed: {safe_err}") from exc
+
+        cs_url = s3.object_url("consolidation_state.parquet")
+        try:
+            cs_cols = await self._common_s3_columns("consolidation_state", cs_url, s3)
+            cs_col_list = ", ".join(cs_cols)
+            if replace:
+                await self._sessions.query(
+                    f"TRUNCATE TABLE {self.db_name}.consolidation_state", "CSV"
+                )
+                await self._sessions.query(
+                    f"INSERT INTO {self.db_name}.consolidation_state ({cs_col_list}) "
+                    f"SELECT {cs_col_list} FROM s3({sql_quote(cs_url)}, "
+                    f"{sql_quote(s3.access_key)}, {sql_quote(s3.secret_key)}, 'Parquet') "
+                    f"SETTINGS {_S3_READ_SETTINGS}",
+                    "CSV",
+                )
+            else:
+                cs_select_list = ", ".join(f"s.{col}" for col in cs_cols)
+                await self._sessions.query(
+                    f"INSERT INTO {self.db_name}.consolidation_state ({cs_col_list}) "
+                    f"SELECT {cs_select_list} "
+                    f"FROM s3({sql_quote(cs_url)}, {sql_quote(s3.access_key)}, "
+                    f"{sql_quote(s3.secret_key)}, 'Parquet') AS s "
+                    f"LEFT ANTI JOIN ("
+                    f"SELECT source, agent, conversation_id "
+                    f"FROM {self.db_name}.consolidation_state FINAL"
+                    f") AS c "
+                    f"ON s.source = c.source "
+                    f"AND s.agent = c.agent "
+                    f"AND s.conversation_id = c.conversation_id "
+                    f"LIMIT 1 BY s.source, s.agent, s.conversation_id "
+                    f"SETTINGS {_S3_READ_SETTINGS}",
+                    "CSV",
+                )
+            logger.info("S3 restore: imported %s.consolidation_state <- %s", self.db_name, cs_url)
+        except Exception as exc:
+            logger.info(
+                "S3 restore: skipping optional consolidation_state.parquet (%s)",
+                _redact_s3_secrets(str(exc), s3),
+            )
 
         return {
             "status": "restored",
