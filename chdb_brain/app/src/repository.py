@@ -289,6 +289,15 @@ class BrainRepository:
         """Batch-insert transcript rows into ``transcripts``."""
         if not rows:
             return 0
+        valid_rows = [
+            row
+            for row in rows
+            if str(row.get("content", "")).strip()
+            and str(row.get("conversation_id", "")).strip()
+            and str(row.get("entry_id", "")).strip()
+        ]
+        if not valid_rows:
+            return 0
         now = utc_now_str()
         values_sql = [
             "("
@@ -302,7 +311,7 @@ class BrainRepository:
             f"{sql_quote(str(row.get('timestamp', '')))}, "
             f"{sql_quote(now)}"
             ")"
-            for row in rows
+            for row in valid_rows
         ]
         sql = (
             f"INSERT INTO {self.db_name}.transcripts "

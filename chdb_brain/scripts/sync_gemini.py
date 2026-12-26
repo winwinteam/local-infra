@@ -90,7 +90,7 @@ def _load_workspace_map(gemini_dir: Path) -> dict[str, str]:
     return workspace_map
 
 
-def _extract_text(obj: Any) -> str:
+def _extract_text(obj: Any, *, allow_json_fallback: bool = True) -> str:
     if isinstance(obj, str):
         return obj
     if isinstance(obj, dict):
@@ -98,11 +98,34 @@ def _extract_text(obj: Any) -> str:
             val = obj.get(key)
             if isinstance(val, str) and val.strip():
                 return val
-        return json.dumps(obj, ensure_ascii=False)
+        return json.dumps(obj, ensure_ascii=False) if allow_json_fallback else ""
     if isinstance(obj, list):
-        parts = [_extract_text(item) for item in obj]
+        parts = [_extract_text(item, allow_json_fallback=allow_json_fallback) for item in obj]
         return "\n".join(p for p in parts if p)
     return str(obj)
+
+
+def _iter_transcript_paths(brain_dir: Path) -> list[Path]:
+    """Return one transcript path per conversation, preferring transcript_full.jsonl."""
+    selected: list[Path] = []
+    for conv_dir in sorted(brain_dir.iterdir()):
+        if not conv_dir.is_dir():
+            continue
+        logs_dir = conv_dir / ".system_generated" / "logs"
+        full_path = logs_dir / "transcript_full.jsonl"
+        compact_path = logs_dir / "transcript.jsonl"
+        if full_path.is_file():
+            selected.append(full_path)
+        elif compact_path.is_file():
+            selected.append(compact_path)
+    return selected
+
+
+def _content_cap_for_role(role: str) -> int:
+    """Return max character length stored per transcript row."""
+    if role in ("USER_INPUT", "PLANNER_RESPONSE"):
+        return 65536
+    return 16000
 
 
 def _collect_brain_transcripts(
@@ -117,7 +140,7 @@ def _collect_brain_transcripts(
         return rows
 
     ws_map = workspace_map if workspace_map is not None else _load_workspace_map(gemini_dir)
-    for transcript_path in sorted(brain_dir.glob("*/.system_generated/logs/transcript.jsonl")):
+    for transcript_path in _iter_transcript_paths(brain_dir):
         conv_id = transcript_path.parents[2].name
         mapped_workspace = ws_map.get(conv_id, "")
         try:
@@ -130,14 +153,16 @@ def _collect_brain_transcripts(
                         rec = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    content = _extract_text(rec).strip()
+                    content = _extract_text(rec, allow_json_fallback=False).strip()
                     if not content:
                         continue
                     role = (
-                        str(rec.get("role") or rec.get("type") or "entry")
+                        str(rec.get("role") or rec.get("type") or "").strip()
                         if isinstance(rec, dict)
                         else "entry"
                     )
+                    if not role:
+                        continue
                     ts = (
                         str(rec.get("timestamp") or rec.get("created_at") or "")
                         if isinstance(rec, dict)
@@ -146,6 +171,7 @@ def _collect_brain_transcripts(
                     workspace = mapped_workspace or (
                         str(rec.get("workspace") or "") if isinstance(rec, dict) else ""
                     )
+                    cap = _content_cap_for_role(role)
                     rows.append(
                         {
                             "source": source,
@@ -154,7 +180,7 @@ def _collect_brain_transcripts(
                             "entry_id": f"line-{idx}",
                             "role": role,
                             "workspace": workspace,
-                            "content": content[:16000],
+                            "content": content[:cap],
                             "timestamp": ts,
                         }
                     )

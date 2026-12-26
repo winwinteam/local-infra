@@ -74,3 +74,56 @@ def test_collect_brain_transcripts_applies_workspace_map(fake_gemini_dir: Path) 
     rows = sync_gemini._collect_brain_transcripts(fake_gemini_dir, source="host", agent="agy-cli")
     assert len(rows) == 3
     assert all(row["workspace"] == "/workspace/my-repo" for row in rows)
+
+
+def test_collect_brain_transcripts_prefers_transcript_full(fake_gemini_dir: Path) -> None:
+    """sync_gemini should prefer transcript_full.jsonl over truncated transcript.jsonl."""
+    rows = sync_gemini._collect_brain_transcripts(fake_gemini_dir, source="host", agent="agy-cli")
+    assert rows[1]["content"] == "Full response content without truncation."
+
+
+def test_collect_brain_transcripts_skips_tool_envelopes_and_blank_rows(tmp_path: Path) -> None:
+    """Tool-call-only envelopes, blank content, and blank roles should be skipped."""
+    logs_dir = tmp_path / "brain" / "conv-hygiene" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    records = [
+        {
+            "step_index": "1",
+            "created_at": "2026-12-06T00:00:00Z",
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": "2",
+            "created_at": "2026-12-06T00:01:00Z",
+            "type": "",
+            "content": "No role here",
+        },
+        {
+            "step_index": "3",
+            "created_at": "2026-12-06T00:02:00Z",
+            "type": "USER_INPUT",
+            "content": "   ",
+        },
+        {
+            "step_index": "4",
+            "created_at": "2026-12-06T00:03:00Z",
+            "type": "PLANNER_RESPONSE",
+            "content": "x" * 20000,
+        },
+        {
+            "step_index": "5",
+            "created_at": "2026-12-06T00:04:00Z",
+            "type": "GENERIC",
+            "content": "g" * 20000,
+        },
+    ]
+    (logs_dir / "transcript.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+    )
+    rows = sync_gemini._collect_brain_transcripts(
+        tmp_path, source="host", agent="agy-cli", workspace_map={}
+    )
+    assert len(rows) == 2
+    assert len(rows[0]["content"]) == 20000
+    assert len(rows[1]["content"]) == 16000
