@@ -15,12 +15,15 @@ import json
 import logging
 import os
 import random
+import re
 import socket
 import subprocess
 import sys
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 logger = logging.getLogger("export_agy_otel_to_langfuse")
@@ -140,6 +143,57 @@ def deterministic_span_id(conv_id: str, key: str) -> int:
     """Generate a consistent 64-bit unsigned integer span ID from a conversation and key."""
     val = int(hashlib.sha256(f"{conv_id}:{key}".encode()).hexdigest()[:16], 16)
     return val if val != 0 else 1
+
+
+def resolve_experiment_context(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Resolve A/B experiment environment, tags, and metadata from env vars."""
+    source = env if env is not None else os.environ
+    arm = (source.get("AGY_EXPERIMENT_ARM") or "").strip()
+    experiment_id = (source.get("AGY_EXPERIMENT_ID") or "").strip()
+
+    environment: str | None = None
+    tags: list[str] = []
+
+    if arm:
+        slug = re.sub(r"[^a-z0-9-]+", "-", arm.lower().replace("_", "-")).strip("-")
+        if slug:
+            candidate = slug if slug.startswith("ab-") else f"ab-{slug}"
+            if candidate.startswith("langfuse"):
+                candidate = f"ab-{candidate}"
+            environment = candidate[:40].rstrip("-_") or None
+        tags.extend(["ab:chdb", f"arm:{arm}"])
+
+    if experiment_id:
+        tags.append(f"exp:{experiment_id}")
+
+    return {
+        "arm": arm,
+        "experiment_id": experiment_id,
+        "environment": environment,
+        "tags": tags,
+    }
+
+
+def apply_experiment_span_attributes(span: Any, exp_ctx: Mapping[str, Any]) -> None:
+    """Propagate experiment environment, tags, and metadata onto a span."""
+    environment = exp_ctx.get("environment")
+    if environment:
+        span.set_attribute("langfuse.environment", environment)
+        span.set_attribute("deployment.environment", environment)
+
+    tags = exp_ctx.get("tags")
+    if tags:
+        span.set_attribute("langfuse.trace.tags", list(tags))
+
+    arm = exp_ctx.get("arm")
+    if arm:
+        span.set_attribute("langfuse.trace.metadata.experiment_arm", arm)
+        span.set_attribute("langfuse.observation.metadata.experiment_arm", arm)
+
+    experiment_id = exp_ctx.get("experiment_id")
+    if experiment_id:
+        span.set_attribute("langfuse.trace.metadata.experiment_id", experiment_id)
+        span.set_attribute("langfuse.observation.metadata.experiment_id", experiment_id)
 
 
 def resolve_sandbox_url(url: str, default_port: int = 3100) -> str:
@@ -328,15 +382,20 @@ def export_step() -> None:
             def generate_trace_id(self) -> int:
                 return self._tid
 
+        # Experiment tagging context (no-op unless AGY_EXPERIMENT_ARM / AGY_EXPERIMENT_ID set)
+        exp_ctx = resolve_experiment_context()
+
         # Resource attributes identifying the agent session
-        resource = Resource.create(
-            {
-                "service.name": "antigravity-cli",
-                "telemetry.sdk.language": "python",
-                "yolo.mode": "true",
-                "session.id": conv_id,
-            }
-        )
+        resource_attrs: dict[str, Any] = {
+            "service.name": "antigravity-cli",
+            "telemetry.sdk.language": "python",
+            "yolo.mode": "true",
+            "session.id": conv_id,
+        }
+        if exp_ctx["environment"]:
+            resource_attrs["langfuse.environment"] = exp_ctx["environment"]
+            resource_attrs["deployment.environment"] = exp_ctx["environment"]
+        resource = Resource.create(resource_attrs)
 
         provider = TracerProvider(
             resource=resource,
@@ -371,6 +430,7 @@ def export_step() -> None:
             root_span.set_attribute("langfuse.observation.type", "SPAN")
             root_span.set_attribute("input.value", user_prompt)
             root_span.set_attribute("output.value", final_response)
+            apply_experiment_span_attributes(root_span, exp_ctx)
             root_ctx = set_span_in_context(root_span)
 
             # 2. Iterate steps and construct Gantt chart hierarchy
@@ -397,15 +457,26 @@ def export_step() -> None:
                         gen_span.set_attribute("langfuse.observation.type", "GENERATION")
                         gen_span.set_attribute("model.name", model_name)
                         gen_span.set_attribute("gen_ai.request.model", model_name)
+                        apply_experiment_span_attributes(gen_span, exp_ctx)
 
-                        in_tok = step.get("input_tokens") or 0
-                        out_tok = step.get("output_tokens") or 0
-                        if in_tok:
-                            gen_span.set_attribute("gen_ai.usage.prompt_tokens", in_tok)
+                        # Antigravity transcript input_tokens excludes cache_read_tokens;
+                        # Langfuse v4 subtracts cache_read_input_tokens from prompt_tokens.
+                        in_tok = int(step.get("input_tokens") or 0)
+                        out_tok = int(step.get("output_tokens") or 0)
+                        cache_read_tok = int(step.get("cache_read_tokens") or 0)
+                        prompt_tok = in_tok + cache_read_tok
+                        if prompt_tok:
+                            gen_span.set_attribute("gen_ai.usage.prompt_tokens", prompt_tok)
+                        if cache_read_tok:
+                            gen_span.set_attribute(
+                                "gen_ai.usage.cache_read_input_tokens", cache_read_tok
+                            )
                         if out_tok:
                             gen_span.set_attribute("gen_ai.usage.completion_tokens", out_tok)
-                        if in_tok or out_tok:
-                            gen_span.set_attribute("gen_ai.usage.total_tokens", in_tok + out_tok)
+                        if prompt_tok or out_tok:
+                            gen_span.set_attribute(
+                                "gen_ai.usage.total_tokens", prompt_tok + out_tok
+                            )
 
                         content = step.get("content") or step.get("thinking") or ""
                         gen_span.set_attribute("output.value", content)
@@ -431,6 +502,7 @@ def export_step() -> None:
                             )
                             tool_span.set_attribute("langfuse.observation.type", "SPAN")
                             tool_span.set_attribute("tool.name", tool_name)
+                            apply_experiment_span_attributes(tool_span, exp_ctx)
                             tool_span.set_attribute("input.value", json.dumps(tool_args))
                             tool_span.set_attribute(
                                 "output.value", str(tool_step.get("content", ""))[:4096]
@@ -478,6 +550,7 @@ def export_step() -> None:
                 span.set_attribute("model.name", model_name)
                 span.set_attribute("langfuse.observation.type", "SPAN")
                 span.set_attribute("tool.name", tool_name)
+                apply_experiment_span_attributes(span, exp_ctx)
                 if tool_args:
                     input_str = json.dumps(tool_args)
                     span.set_attribute("langfuse.observation.input", input_str)
