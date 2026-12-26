@@ -233,3 +233,139 @@ def test_collect_filters_by_conversation_ids(fake_gemini_dir: Path) -> None:
         conversation_ids={"non-existent"},
     )
     assert rows == []
+
+
+def test_checkpoint_round_trip_and_default_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoint save/load should round-trip atomically and respect XDG_STATE_HOME."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert (
+        sync_gemini.default_checkpoint_path()
+        == tmp_path / "state" / "chdb_brain" / "sync_checkpoint.json"
+    )
+    cp_path = tmp_path / "cp" / "sync_checkpoint.json"
+    assert sync_gemini._load_checkpoint(cp_path) == {}
+    data = {
+        "/tmp/t.jsonl": {
+            "mtime_ns": 123,
+            "size": 456,
+            "max_created_at": "2026-12-06T00:00:00Z",
+            "first_line_sha1": "abc",
+        }
+    }
+    sync_gemini._save_checkpoint(cp_path, data)
+    assert sync_gemini._load_checkpoint(cp_path) == data
+
+
+def test_checkpoint_incremental_skip_and_append(fake_gemini_dir: Path) -> None:
+    """Unchanged files are skipped; appended files only emit created_at >= max_created_at."""
+    checkpoint: dict[str, dict[str, object]] = {}
+    first_rows = sync_gemini._collect_brain_transcripts(
+        fake_gemini_dir, source="host", agent="agy-cli", checkpoint=checkpoint
+    )
+    assert len(first_rows) == 3
+    assert len(checkpoint) == 1
+
+    # Unchanged file -> 0 rows
+    second_rows = sync_gemini._collect_brain_transcripts(
+        fake_gemini_dir, source="host", agent="agy-cli", checkpoint=checkpoint
+    )
+    assert second_rows == []
+
+    # Append a new record at the same timestamp as the last one + one newer record
+    transcript_path = next(iter(checkpoint))
+    last_ts = first_rows[-1]["timestamp"]
+    appended = [
+        {
+            "step_index": "65",
+            "created_at": last_ts,
+            "type": "PLANNER_RESPONSE",
+            "content": "Same-second boundary record",
+        },
+        {
+            "step_index": "66",
+            "created_at": "2026-12-06T01:00:00Z",
+            "type": "PLANNER_RESPONSE",
+            "content": "Newer record",
+        },
+    ]
+    with Path(transcript_path).open("a", encoding="utf-8") as f:
+        for rec in appended:
+            f.write(json.dumps(rec) + "\n")
+
+    third_rows = sync_gemini._collect_brain_transcripts(
+        fake_gemini_dir, source="host", agent="agy-cli", checkpoint=checkpoint
+    )
+    # Includes boundary record (same created_at) + both new records
+    assert len(third_rows) == 3
+    assert third_rows[-1]["content"] == "Newer record"
+    assert checkpoint[transcript_path]["max_created_at"] == "2026-12-06T01:00:00Z"
+
+
+def test_checkpoint_compaction_detection_and_full_flag(tmp_path: Path) -> None:
+    """Shrinking file size, changed first line, or --full triggers full re-sync."""
+    logs_dir = tmp_path / "brain" / "conv-compact" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    t_path = logs_dir / "transcript.jsonl"
+    rec1 = {
+        "step_index": "1",
+        "created_at": "2026-12-06T00:00:00Z",
+        "type": "USER_INPUT",
+        "content": "First line original",
+    }
+    rec2 = {
+        "step_index": "2",
+        "created_at": "2026-12-06T00:05:00Z",
+        "type": "PLANNER_RESPONSE",
+        "content": "Second line",
+    }
+    t_path.write_text(json.dumps(rec1) + "\n" + json.dumps(rec2) + "\n", encoding="utf-8")
+
+    checkpoint: dict[str, dict[str, object]] = {}
+    rows = sync_gemini._collect_brain_transcripts(
+        tmp_path,
+        source="host",
+        agent="agy-cli",
+        workspace_map={},
+        project_map={},
+        checkpoint=checkpoint,
+    )
+    assert len(rows) == 2
+
+    # Case 1: first_line_sha1 changed (even with larger file size) -> full re-sync
+    rec1_mod = {**rec1, "content": "First line modified and slightly longer"}
+    t_path.write_text(json.dumps(rec1_mod) + "\n" + json.dumps(rec2) + "\n", encoding="utf-8")
+    rows_changed = sync_gemini._collect_brain_transcripts(
+        tmp_path,
+        source="host",
+        agent="agy-cli",
+        workspace_map={},
+        project_map={},
+        checkpoint=checkpoint,
+    )
+    assert len(rows_changed) == 2
+
+    # Case 2: size shrank -> full re-sync
+    t_path.write_text(json.dumps(rec1) + "\n", encoding="utf-8")
+    rows_shrunk = sync_gemini._collect_brain_transcripts(
+        tmp_path,
+        source="host",
+        agent="agy-cli",
+        workspace_map={},
+        project_map={},
+        checkpoint=checkpoint,
+    )
+    assert len(rows_shrunk) == 1
+
+    # Case 3: full=True ignores unchanged checkpoint
+    rows_full = sync_gemini._collect_brain_transcripts(
+        tmp_path,
+        source="host",
+        agent="agy-cli",
+        workspace_map={},
+        project_map={},
+        checkpoint=checkpoint,
+        full=True,
+    )
+    assert len(rows_full) == 1

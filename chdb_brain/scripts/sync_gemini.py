@@ -17,9 +17,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -28,6 +30,55 @@ from typing import Any
 CONSOLIDATE_PROJECT = "chdb-consolidate"
 CONSOLIDATE_SENTINEL = "[chdb-consolidate]"
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def default_checkpoint_path() -> Path:
+    """Return the per-host default path for the sync checkpoint JSON file."""
+    state_home = os.environ.get("XDG_STATE_HOME")
+    base = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    return base / "chdb_brain" / "sync_checkpoint.json"
+
+
+def _load_checkpoint(path: Path) -> dict[str, dict[str, Any]]:
+    """Load per-file sync checkpoints from disk, returning {} if absent or invalid."""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"WARN: failed to load checkpoint {path}: {exc}", file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        print(f"WARN: invalid checkpoint format in {path}: expected JSON object", file=sys.stderr)
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+
+def _save_checkpoint(path: Path, checkpoint: dict[str, dict[str, Any]]) -> None:
+    """Atomically write the sync checkpoint JSON file (tmp + fsync + os.replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(checkpoint, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _file_first_line_sha1(path: Path) -> str:
+    """Return the SHA-1 hex digest of the first line of a file."""
+    with path.open("rb") as f:
+        first_line = f.readline()
+    return hashlib.sha1(first_line, usedforsecurity=False).hexdigest()
 
 
 def _strip_user_request_wrapper(text: str) -> str:
@@ -199,6 +250,8 @@ def _collect_brain_transcripts(
     project_map: dict[str, str] | None = None,
     consolidate_project_ids: set[str] | None = None,
     conversation_ids: set[str] | None = None,
+    checkpoint: dict[str, dict[str, Any]] | None = None,
+    full: bool = False,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     brain_dir = gemini_dir / "brain"
@@ -225,10 +278,41 @@ def _collect_brain_transcripts(
         conv_project_id = proj_map.get(conv_id, "")
         if conv_project_id and conv_project_id in excluded_projects:
             continue
+        path_key = str(transcript_path)
+        prev_cp = checkpoint.get(path_key) if (checkpoint is not None and not full) else None
+        try:
+            st = transcript_path.stat()
+            first_line_sha1 = _file_first_line_sha1(transcript_path)
+        except OSError as exc:
+            print(f"WARN: skipped {transcript_path}: {exc}", file=sys.stderr)
+            continue
+
+        min_created_at = ""
+        if prev_cp is not None:
+            prev_mtime = prev_cp.get("mtime_ns")
+            prev_size = int(prev_cp.get("size", 0))
+            prev_sha1 = str(prev_cp.get("first_line_sha1") or "")
+            if (
+                st.st_mtime_ns == prev_mtime
+                and st.st_size == prev_size
+                and first_line_sha1 == prev_sha1
+            ):
+                continue
+            # Compaction detection: size shrank or first line changed -> full re-sync.
+            if st.st_size < prev_size or first_line_sha1 != prev_sha1:
+                min_created_at = ""
+            else:
+                min_created_at = str(prev_cp.get("max_created_at") or "")
+
         mapped_workspace = ws_map.get(conv_id, "")
         conv_rows: list[dict[str, Any]] = []
         seen_first_user_input = False
         excluded_by_sentinel = False
+        max_created_at = (
+            str(prev_cp.get("max_created_at") or "")
+            if (prev_cp is not None and min_created_at)
+            else ""
+        )
         try:
             with transcript_path.open("r", encoding="utf-8", errors="replace") as f:
                 for idx, line in enumerate(f):
@@ -260,6 +344,10 @@ def _collect_brain_transcripts(
                         if isinstance(rec, dict)
                         else ""
                     )
+                    if ts and ts > max_created_at:
+                        max_created_at = ts
+                    if min_created_at and ts and ts < min_created_at:
+                        continue
                     workspace = mapped_workspace or (
                         str(rec.get("workspace") or "") if isinstance(rec, dict) else ""
                     )
@@ -282,6 +370,13 @@ def _collect_brain_transcripts(
             continue
         if not excluded_by_sentinel:
             rows.extend(conv_rows)
+        if checkpoint is not None:
+            checkpoint[path_key] = {
+                "mtime_ns": st.st_mtime_ns,
+                "size": st.st_size,
+                "max_created_at": max_created_at,
+                "first_line_sha1": first_line_sha1,
+            }
     return rows
 
 
@@ -353,7 +448,12 @@ def main() -> None:
     parser.add_argument(
         "--full",
         action="store_true",
-        help="Force a full sync (default until incremental checkpointing is enabled).",
+        help="Force a full sync, ignoring saved per-file checkpoints.",
+    )
+    parser.add_argument(
+        "--checkpoint-path",
+        default=str(default_checkpoint_path()),
+        help="Path to the per-file incremental sync checkpoint JSON file.",
     )
     parser.add_argument(
         "--conversation-id",
@@ -370,11 +470,15 @@ def main() -> None:
         sys.exit(1)
 
     conv_filter = set(args.conversation_ids) if args.conversation_ids else None
+    checkpoint_path = Path(args.checkpoint_path).expanduser()
+    checkpoint = _load_checkpoint(checkpoint_path)
     rows = _collect_brain_transcripts(
         gemini_dir,
         args.source,
         args.agent,
         conversation_ids=conv_filter,
+        checkpoint=checkpoint,
+        full=args.full,
     )
     if conv_filter is None:
         rows.extend(_collect_history(gemini_dir, args.source, args.agent))
@@ -387,6 +491,7 @@ def main() -> None:
     for i in range(0, len(rows), args.batch_size):
         batch = rows[i : i + args.batch_size]
         total += _post_batch(args.url, batch)
+    _save_checkpoint(checkpoint_path, checkpoint)
     print(f"Ingested {total} rows into {args.url}")
 
 
