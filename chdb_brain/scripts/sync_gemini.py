@@ -173,6 +173,24 @@ def _content_cap_for_role(role: str) -> int:
     return 16000
 
 
+def _build_entry_id(rec: Any, idx: int, ts: str, role: str) -> str:
+    """Build a compaction-safe composite entry_id keyed by step_index and created_at|type."""
+    if isinstance(rec, dict) and rec.get("step_index") is not None:
+        raw_step = str(rec.get("step_index")).strip()
+        try:
+            step_n = int(raw_step)
+        except ValueError:
+            pass
+        else:
+            rec_created = str(rec.get("created_at") or ts or "").strip()
+            rec_type = str(rec.get("type") or role or "").strip()
+            digest = hashlib.sha1(
+                f"{rec_created}|{rec_type}".encode(), usedforsecurity=False
+            ).hexdigest()[:8]
+            return f"step-{step_n}-{digest}"
+    return f"line-{idx}"
+
+
 def _collect_brain_transcripts(
     gemini_dir: Path,
     source: str,
@@ -180,6 +198,7 @@ def _collect_brain_transcripts(
     workspace_map: dict[str, str] | None = None,
     project_map: dict[str, str] | None = None,
     consolidate_project_ids: set[str] | None = None,
+    conversation_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     brain_dir = gemini_dir / "brain"
@@ -201,6 +220,8 @@ def _collect_brain_transcripts(
 
     for transcript_path in _iter_transcript_paths(brain_dir):
         conv_id = transcript_path.parents[2].name
+        if conversation_ids is not None and conv_id not in conversation_ids:
+            continue
         conv_project_id = proj_map.get(conv_id, "")
         if conv_project_id and conv_project_id in excluded_projects:
             continue
@@ -243,12 +264,13 @@ def _collect_brain_transcripts(
                         str(rec.get("workspace") or "") if isinstance(rec, dict) else ""
                     )
                     cap = _content_cap_for_role(role)
+                    entry_id = _build_entry_id(rec, idx, ts, role)
                     conv_rows.append(
                         {
                             "source": source,
                             "agent": agent,
                             "conversation_id": conv_id,
-                            "entry_id": f"line-{idx}",
+                            "entry_id": entry_id,
                             "role": role,
                             "workspace": workspace,
                             "content": content[:cap],
@@ -328,6 +350,18 @@ def main() -> None:
     )
     parser.add_argument("--url", default="http://127.0.0.1:8765", help="chDB Brain base URL")
     parser.add_argument("--batch-size", type=int, default=100, help="Rows per POST batch")
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Force a full sync (default until incremental checkpointing is enabled).",
+    )
+    parser.add_argument(
+        "--conversation-id",
+        action="append",
+        dest="conversation_ids",
+        default=[],
+        help="Limit sync to specific conversation ID(s) (repeatable).",
+    )
     args = parser.parse_args()
 
     gemini_dir = Path(args.gemini_dir).expanduser()
@@ -335,8 +369,15 @@ def main() -> None:
         print(f"ERROR: directory not found: {gemini_dir}", file=sys.stderr)
         sys.exit(1)
 
-    rows = _collect_brain_transcripts(gemini_dir, args.source, args.agent)
-    rows.extend(_collect_history(gemini_dir, args.source, args.agent))
+    conv_filter = set(args.conversation_ids) if args.conversation_ids else None
+    rows = _collect_brain_transcripts(
+        gemini_dir,
+        args.source,
+        args.agent,
+        conversation_ids=conv_filter,
+    )
+    if conv_filter is None:
+        rows.extend(_collect_history(gemini_dir, args.source, args.agent))
     print(
         f"Collected {len(rows)} entries from {gemini_dir} "
         f"(source={args.source}, agent={args.agent})"

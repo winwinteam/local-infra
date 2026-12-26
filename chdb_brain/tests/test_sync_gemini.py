@@ -206,3 +206,30 @@ def test_collect_sentinel_fallback_only_checks_first_user_input(tmp_path: Path) 
         tmp_path, source="host", agent="agy-cli", workspace_map={}, project_map={}
     )
     assert [r["conversation_id"] for r in rows] == ["conv-design", "conv-design"]
+
+
+def test_build_entry_id_is_distinct_for_restarted_step_index(fake_gemini_dir: Path) -> None:
+    """Duplicate step_index at different timestamps must yield distinct composite keys."""
+    rows = sync_gemini._collect_brain_transcripts(fake_gemini_dir, source="host", agent="agy-cli")
+    ids = [r["entry_id"] for r in rows]
+    assert all(eid.startswith("step-") for eid in ids)
+    assert len(ids) == len(set(ids))
+    assert ids[0].startswith("step-64-")
+    assert ids[2].startswith("step-64-")
+    assert ids[0] != ids[2]
+
+
+def test_build_entry_id_falls_back_to_line_index_without_step_index() -> None:
+    """Records missing step_index should fall back to line-{idx}."""
+    assert sync_gemini._build_entry_id({"type": "USER_INPUT"}, 7, "", "USER_INPUT") == "line-7"
+
+
+def test_collect_filters_by_conversation_ids(fake_gemini_dir: Path) -> None:
+    """conversation_ids filter should return only matching conversations."""
+    rows = sync_gemini._collect_brain_transcripts(
+        fake_gemini_dir,
+        source="host",
+        agent="agy-cli",
+        conversation_ids={"non-existent"},
+    )
+    assert rows == []
