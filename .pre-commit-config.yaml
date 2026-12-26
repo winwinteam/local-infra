@@ -116,6 +116,16 @@ repos:
 
   - repo: local
     hooks:
+      - id: chdb-brain-pytest
+        name: chdb_brain pytest (pre-push)
+        entry: bash -c '.venv/bin/python -m pytest chdb_brain/tests'
+        language: system
+        pass_filenames: false
+        files: ^chdb_brain/
+        stages: [pre-push]
+
+  - repo: local
+    hooks:
       - id: act-local-ci
         name: Run GitHub CI workflow locally via nektos/act
         entry: act workflow_dispatch -W .github/workflows/ci.yml
