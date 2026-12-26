@@ -44,3 +44,5 @@ docs-portal/.wrangler/
 docs-portal/.dev.vars*
 
 **/__pycache__/
+
+langfuse/skills-lock.json
