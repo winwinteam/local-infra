@@ -104,7 +104,7 @@ class TranscriptRowInput(BaseModel):
 class TranscriptIngestRequest(BaseModel):
     """Batch payload for idempotent transcript ingestion."""
 
-    rows: list[dict[str, Any]] = Field(
+    rows: list[TranscriptRowInput] = Field(
         description=(
             "List of transcript row objects (keys: source, agent, conversation_id, "
             "entry_id, role, workspace, content, timestamp)."
