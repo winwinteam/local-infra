@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import brain_query
 import sync_gemini
 
 
@@ -38,20 +39,9 @@ def _http_json(
 
 
 def _query_sql(base_url: str, sql: str, timeout: int = 60) -> list[dict[str, Any]]:
-    """Run a read-only SQL query via the chDB Brain HTTP API."""
-    body = _http_json(
-        f"{base_url.rstrip('/')}/api/query",
-        method="POST",
-        payload={"sql": sql},
-        timeout=timeout,
-    )
-    rows = body.get("rows")
-    if isinstance(rows, list):
-        return rows
-    raw = body.get("data", "")
-    if isinstance(raw, str):
-        return [json.loads(line) for line in raw.splitlines() if line.strip()]
-    return []
+    """Run a read-only SQL query via the chDB Brain MCP ``brain_query`` tool."""
+    raw = brain_query.brain_query(base_url, sql, output_format="JSONEachRow")
+    return [json.loads(line) for line in raw.splitlines() if line.strip()]
 
 
 def _role_counts(base_url: str, agent: str) -> dict[str, int]:
