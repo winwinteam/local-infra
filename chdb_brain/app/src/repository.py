@@ -210,7 +210,7 @@ class BrainRepository:
         filters = [
             f"(positionCaseInsensitive(content, {q_lit}) > 0 "
             f"OR positionCaseInsensitive(title, {q_lit}) > 0 "
-            f"OR has(tags, {q_lit}))"
+            f"OR arrayExists(t -> lowerUTF8(t) = lowerUTF8({q_lit}), tags))"
         ]
         if source:
             filters.append(f"source = {sql_quote(source)}")
@@ -289,6 +289,15 @@ class BrainRepository:
         """Batch-insert transcript rows into ``transcripts``."""
         if not rows:
             return 0
+        valid_rows = [
+            row
+            for row in rows
+            if str(row.get("content", "")).strip()
+            and str(row.get("conversation_id", "")).strip()
+            and str(row.get("entry_id", "")).strip()
+        ]
+        if not valid_rows:
+            return 0
         now = utc_now_str()
         values_sql = [
             "("
@@ -302,7 +311,7 @@ class BrainRepository:
             f"{sql_quote(str(row.get('timestamp', '')))}, "
             f"{sql_quote(now)}"
             ")"
-            for row in rows
+            for row in valid_rows
         ]
         sql = (
             f"INSERT INTO {self.db_name}.transcripts "
@@ -390,6 +399,28 @@ class BrainRepository:
 
         return {"status": "backed_up", "memories_url": mem_url, "transcripts_url": tx_url}
 
+    async def _common_s3_columns(self, table: str, url: str, s3: S3Config) -> list[str]:
+        """Return ordered columns present in both the live table and the S3 Parquet snapshot."""
+        table_desc = parse_json_each_row(
+            await self._sessions.query(f"DESCRIBE TABLE {self.db_name}.{table}")
+        )
+        table_cols = [str(r["name"]) for r in table_desc if r.get("name")]
+
+        s3_desc = parse_json_each_row(
+            await self._sessions.query(
+                f"DESCRIBE TABLE s3({sql_quote(url)}, {sql_quote(s3.access_key)}, "
+                f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                f"SETTINGS {_S3_READ_SETTINGS}"
+            )
+        )
+        s3_cols = {str(r["name"]) for r in s3_desc if r.get("name")}
+        common = [col for col in table_cols if col in s3_cols]
+        if not common:
+            raise S3OperationError(
+                f"No overlapping columns between {self.db_name}.{table} and snapshot {url}"
+            )
+        return common
+
     async def restore_from_s3(self, *, replace: bool = False) -> dict[str, Any]:
         """Restore ``memories`` and ``transcripts`` from Parquet snapshots in S3/RustFS."""
         s3 = self._config.s3
@@ -443,14 +474,16 @@ class BrainRepository:
             await self._sessions.query(f"TRUNCATE TABLE {self.db_name}.transcripts", "CSV")
 
             try:
+                mem_cols = await self._common_s3_columns("memories", mem_url, s3)
+                mem_col_list = ", ".join(mem_cols)
                 logger.info(
                     "S3 restore (replace): importing %s.memories <- %s", self.db_name, mem_url
                 )
                 step_start = time.monotonic()
                 await self._sessions.query(
-                    f"INSERT INTO {self.db_name}.memories "
-                    f"SELECT * FROM s3({sql_quote(mem_url)}, {sql_quote(s3.access_key)}, "
-                    f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                    f"INSERT INTO {self.db_name}.memories ({mem_col_list}) "
+                    f"SELECT {mem_col_list} FROM s3({sql_quote(mem_url)}, "
+                    f"{sql_quote(s3.access_key)}, {sql_quote(s3.secret_key)}, 'Parquet') "
                     f"SETTINGS {_S3_READ_SETTINGS}",
                     "CSV",
                 )
@@ -460,14 +493,16 @@ class BrainRepository:
                     time.monotonic() - step_start,
                 )
 
+                tx_cols = await self._common_s3_columns("transcripts", tx_url, s3)
+                tx_col_list = ", ".join(tx_cols)
                 logger.info(
                     "S3 restore (replace): importing %s.transcripts <- %s", self.db_name, tx_url
                 )
                 step_start = time.monotonic()
                 await self._sessions.query(
-                    f"INSERT INTO {self.db_name}.transcripts "
-                    f"SELECT * FROM s3({sql_quote(tx_url)}, {sql_quote(s3.access_key)}, "
-                    f"{sql_quote(s3.secret_key)}, 'Parquet') "
+                    f"INSERT INTO {self.db_name}.transcripts ({tx_col_list}) "
+                    f"SELECT {tx_col_list} FROM s3({sql_quote(tx_url)}, "
+                    f"{sql_quote(s3.access_key)}, {sql_quote(s3.secret_key)}, 'Parquet') "
                     f"SETTINGS {_S3_READ_SETTINGS}",
                     "CSV",
                 )
@@ -488,6 +523,9 @@ class BrainRepository:
                 mem_before = int((await self._sessions.query(mem_count_sql, "CSV")).strip() or "0")
                 tx_before = int((await self._sessions.query(tx_count_sql, "CSV")).strip() or "0")
 
+                mem_cols = await self._common_s3_columns("memories", mem_url, s3)
+                mem_col_list = ", ".join(mem_cols)
+                mem_select_list = ", ".join(f"s.{col}" for col in mem_cols)
                 logger.info(
                     "S3 restore (append/anti-join): importing %s.memories <- %s (local=%d)",
                     self.db_name,
@@ -496,8 +534,8 @@ class BrainRepository:
                 )
                 step_start = time.monotonic()
                 await self._sessions.query(
-                    f"INSERT INTO {self.db_name}.memories "
-                    f"SELECT s.* "
+                    f"INSERT INTO {self.db_name}.memories ({mem_col_list}) "
+                    f"SELECT {mem_select_list} "
                     f"FROM s3({sql_quote(mem_url)}, {sql_quote(s3.access_key)}, "
                     f"{sql_quote(s3.secret_key)}, 'Parquet') AS s "
                     f"LEFT ANTI JOIN (SELECT id FROM {self.db_name}.memories) AS m "
@@ -515,6 +553,9 @@ class BrainRepository:
                     time.monotonic() - step_start,
                 )
 
+                tx_cols = await self._common_s3_columns("transcripts", tx_url, s3)
+                tx_col_list = ", ".join(tx_cols)
+                tx_select_list = ", ".join(f"s.{col}" for col in tx_cols)
                 logger.info(
                     "S3 restore (append/anti-join): importing %s.transcripts <- %s (local=%d)",
                     self.db_name,
@@ -523,8 +564,8 @@ class BrainRepository:
                 )
                 step_start = time.monotonic()
                 await self._sessions.query(
-                    f"INSERT INTO {self.db_name}.transcripts "
-                    f"SELECT s.* "
+                    f"INSERT INTO {self.db_name}.transcripts ({tx_col_list}) "
+                    f"SELECT {tx_select_list} "
                     f"FROM s3({sql_quote(tx_url)}, {sql_quote(s3.access_key)}, "
                     f"{sql_quote(s3.secret_key)}, 'Parquet') AS s "
                     f"LEFT ANTI JOIN ("
