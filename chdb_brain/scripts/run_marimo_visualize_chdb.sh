@@ -6,7 +6,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-NOTEBOOK_PATH="${SCRIPT_DIR}/mariomo_visualize_chdb.py"
+NOTEBOOK_PATH="${SCRIPT_DIR}/marimo_visualize_chdb.py"
 
 if ! command -v uv >/dev/null 2>&1; then
     echo "[ERROR] 'uv' is required but was not found in PATH." >&2

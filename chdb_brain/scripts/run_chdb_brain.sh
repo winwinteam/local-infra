@@ -42,7 +42,13 @@ else
   exit 1
 fi
 
-mkdir -p "$SERVICE_DIR/data"
+CHDB_BRAIN_HOST_DATA_DIR="${CHDB_BRAIN_HOST_DATA_DIR:-./data}"
+case "$CHDB_BRAIN_HOST_DATA_DIR" in
+  "~/"*) HOST_DATA_DIR="$HOME/${CHDB_BRAIN_HOST_DATA_DIR#~/}" ;;
+  /*) HOST_DATA_DIR="$CHDB_BRAIN_HOST_DATA_DIR" ;;
+  *) HOST_DATA_DIR="$SERVICE_DIR/${CHDB_BRAIN_HOST_DATA_DIR#./}" ;;
+esac
+mkdir -p "$HOST_DATA_DIR"
 
 BASE_URL="http://${CHDB_BRAIN_CONNECT_IP}:${CHDB_BRAIN_PORT}"
 MCP_URL="${BASE_URL}/mcp"
@@ -115,7 +121,8 @@ echo "=========================================================="
 echo " - Runtime:   ${COMPOSE_CMD[*]}"
 echo " - MCP URL:   ${MCP_URL}"
 echo " - Health:    ${BASE_URL}/healthz"
-echo " - Data dir:  ${SERVICE_DIR}/data"
+echo " - Docs:      ${BASE_URL}/docs"
+echo " - Data dir:  ${HOST_DATA_DIR}"
 echo "=========================================================="
 echo "Run smoke tests: bash scripts/test_chdb_brain.sh"
 echo "=========================================================="

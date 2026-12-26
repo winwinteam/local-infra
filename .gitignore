@@ -29,9 +29,20 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+__marimo__/
+chdb_brain/scripts/layouts/
 
 # Node artifacts
 node_modules/
 package-lock.json
 
+# Unified docs portal build outputs
+docs-portal/public/
+docs-portal/dist/
+docs-portal/.cloudflare/
+docs-portal/.wrangler/
+docs-portal/.dev.vars*
+
 **/__pycache__/
+
+langfuse/skills-lock.json
