@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 import urllib.parse
@@ -24,18 +25,43 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-
-def _normalize_workspace_uri(uri: str) -> str:
-    """Normalize a workspace URI or path to a decoded filesystem path."""
-    cleaned = uri.strip()
-    if cleaned.startswith("file://"):
-        cleaned = cleaned[len("file://") :]
-    return urllib.parse.unquote(cleaned).rstrip("/")
+CONSOLIDATE_PROJECT = "chdb-consolidate"
+CONSOLIDATE_SENTINEL = "[chdb-consolidate]"
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 
 
-def _load_workspace_map(gemini_dir: Path) -> dict[str, str]:
-    """Load conversation_id -> workspace path from summaries DB and history fallback."""
+def _strip_user_request_wrapper(text: str) -> str:
+    """Extract inner prompt text from <USER_REQUEST>...</USER_REQUEST> if present."""
+    match = _USER_REQUEST_RE.search(text)
+    return (match.group(1) if match else text).strip()
+
+
+def resolve_consolidate_project_ids(projects_dir: Path | None = None) -> set[str]:
+    """Resolve project IDs matching ``CONSOLIDATE_PROJECT`` from ~/.gemini/config/projects."""
+    ids = {CONSOLIDATE_PROJECT}
+    config_dir = projects_dir or (Path.home() / ".gemini" / "config" / "projects")
+    if not config_dir.is_dir():
+        return ids
+    for path in sorted(config_dir.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        proj_id = str(data.get("id") or "").strip()
+        proj_name = str(data.get("name") or "").strip()
+        if proj_id and (proj_id == CONSOLIDATE_PROJECT or proj_name == CONSOLIDATE_PROJECT):
+            ids.add(proj_id)
+    return ids
+
+
+def _load_summary_metadata(
+    gemini_dir: Path,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Load (workspace_map, project_map) from conversation_summaries.db and history fallback."""
     workspace_map: dict[str, str] = {}
+    project_map: dict[str, str] = {}
 
     db_path = gemini_dir / "conversation_summaries.db"
     if db_path.is_file():
@@ -45,8 +71,13 @@ def _load_workspace_map(gemini_dir: Path) -> dict[str, str]:
             rows = conn.execute(
                 "SELECT conversation_id, workspace_uris, project_id FROM conversation_summaries"
             ).fetchall()
-            for conv_id, raw_uris, _project_id in rows:
-                if not conv_id or not raw_uris:
+            for conv_id, raw_uris, project_id in rows:
+                if not conv_id:
+                    continue
+                conv_key = str(conv_id)
+                if project_id:
+                    project_map[conv_key] = str(project_id).strip()
+                if not raw_uris:
                     continue
                 try:
                     uris = json.loads(raw_uris) if isinstance(raw_uris, str) else raw_uris
@@ -55,7 +86,7 @@ def _load_workspace_map(gemini_dir: Path) -> dict[str, str]:
                 if isinstance(uris, list) and uris and isinstance(uris[0], str):
                     ws = _normalize_workspace_uri(uris[0])
                     if ws:
-                        workspace_map[str(conv_id)] = ws
+                        workspace_map[conv_key] = ws
         except sqlite3.Error as exc:
             print(f"WARN: failed to read {db_path}: {exc}", file=sys.stderr)
         finally:
@@ -87,6 +118,20 @@ def _load_workspace_map(gemini_dir: Path) -> dict[str, str]:
         except OSError as exc:
             print(f"WARN: failed to read {history_path}: {exc}", file=sys.stderr)
 
+    return workspace_map, project_map
+
+
+def _normalize_workspace_uri(uri: str) -> str:
+    """Normalize a workspace URI or path to a decoded filesystem path."""
+    cleaned = uri.strip()
+    if cleaned.startswith("file://"):
+        cleaned = cleaned[len("file://") :]
+    return urllib.parse.unquote(cleaned).rstrip("/")
+
+
+def _load_workspace_map(gemini_dir: Path) -> dict[str, str]:
+    """Load conversation_id -> workspace path from summaries DB and history fallback."""
+    workspace_map, _project_map = _load_summary_metadata(gemini_dir)
     return workspace_map
 
 
@@ -133,16 +178,36 @@ def _collect_brain_transcripts(
     source: str,
     agent: str,
     workspace_map: dict[str, str] | None = None,
+    project_map: dict[str, str] | None = None,
+    consolidate_project_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     brain_dir = gemini_dir / "brain"
     if not brain_dir.is_dir():
         return rows
 
-    ws_map = workspace_map if workspace_map is not None else _load_workspace_map(gemini_dir)
+    if workspace_map is None or project_map is None:
+        loaded_ws, loaded_proj = _load_summary_metadata(gemini_dir)
+        ws_map = workspace_map if workspace_map is not None else loaded_ws
+        proj_map = project_map if project_map is not None else loaded_proj
+    else:
+        ws_map = workspace_map
+        proj_map = project_map
+    excluded_projects = (
+        consolidate_project_ids
+        if consolidate_project_ids is not None
+        else resolve_consolidate_project_ids()
+    )
+
     for transcript_path in _iter_transcript_paths(brain_dir):
         conv_id = transcript_path.parents[2].name
+        conv_project_id = proj_map.get(conv_id, "")
+        if conv_project_id and conv_project_id in excluded_projects:
+            continue
         mapped_workspace = ws_map.get(conv_id, "")
+        conv_rows: list[dict[str, Any]] = []
+        seen_first_user_input = False
+        excluded_by_sentinel = False
         try:
             with transcript_path.open("r", encoding="utf-8", errors="replace") as f:
                 for idx, line in enumerate(f):
@@ -163,6 +228,12 @@ def _collect_brain_transcripts(
                     )
                     if not role:
                         continue
+                    if not conv_project_id and not seen_first_user_input and role == "USER_INPUT":
+                        seen_first_user_input = True
+                        inner = _strip_user_request_wrapper(content)
+                        if inner.startswith(CONSOLIDATE_SENTINEL):
+                            excluded_by_sentinel = True
+                            break
                     ts = (
                         str(rec.get("timestamp") or rec.get("created_at") or "")
                         if isinstance(rec, dict)
@@ -172,7 +243,7 @@ def _collect_brain_transcripts(
                         str(rec.get("workspace") or "") if isinstance(rec, dict) else ""
                     )
                     cap = _content_cap_for_role(role)
-                    rows.append(
+                    conv_rows.append(
                         {
                             "source": source,
                             "agent": agent,
@@ -186,6 +257,9 @@ def _collect_brain_transcripts(
                     )
         except OSError as exc:
             print(f"WARN: skipped {transcript_path}: {exc}", file=sys.stderr)
+            continue
+        if not excluded_by_sentinel:
+            rows.extend(conv_rows)
     return rows
 
 

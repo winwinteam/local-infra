@@ -127,3 +127,82 @@ def test_collect_brain_transcripts_skips_tool_envelopes_and_blank_rows(tmp_path:
     assert len(rows) == 2
     assert len(rows[0]["content"]) == 20000
     assert len(rows[1]["content"]) == 16000
+
+
+def test_collect_excludes_consolidator_by_project_id(tmp_path: Path) -> None:
+    """Conversations with the consolidator project_id should be excluded."""
+    logs_dir = tmp_path / "brain" / "conv-cons" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    (logs_dir / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "step_index": "1",
+                "created_at": "2026-12-06T00:00:00Z",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\nhello\n</USER_REQUEST>",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rows = sync_gemini._collect_brain_transcripts(
+        tmp_path,
+        source="host",
+        agent="agy-cli",
+        workspace_map={},
+        project_map={"conv-cons": "custom-cons-id"},
+        consolidate_project_ids={"chdb-consolidate", "custom-cons-id"},
+    )
+    assert rows == []
+
+
+def test_collect_sentinel_fallback_only_checks_first_user_input(tmp_path: Path) -> None:
+    """First USER_INPUT starting with sentinel is excluded; mid-conversation mention is kept."""
+    excluded_dir = tmp_path / "brain" / "conv-sentinel" / ".system_generated" / "logs"
+    excluded_dir.mkdir(parents=True)
+    (excluded_dir / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "step_index": "1",
+                "created_at": "2026-12-06T00:00:00Z",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\n[chdb-consolidate] extract\n</USER_REQUEST>",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    kept_dir = tmp_path / "brain" / "conv-design" / ".system_generated" / "logs"
+    kept_dir.mkdir(parents=True)
+    (kept_dir / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": "1",
+                        "created_at": "2026-12-06T00:00:00Z",
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>\nDesign note\n</USER_REQUEST>",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": "2",
+                        "created_at": "2026-12-06T00:01:00Z",
+                        "type": "USER_INPUT",
+                        "content": (
+                            "<USER_REQUEST>\n[chdb-consolidate] mentioned later\n</USER_REQUEST>"
+                        ),
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rows = sync_gemini._collect_brain_transcripts(
+        tmp_path, source="host", agent="agy-cli", workspace_map={}, project_map={}
+    )
+    assert [r["conversation_id"] for r in rows] == ["conv-design", "conv-design"]
